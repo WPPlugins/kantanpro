@@ -1,0 +1,1287 @@
+<?php
+/**
+ * KTPWP ショートコード管理クラス
+ *
+ * @package KTPWP
+ * @since 0.1.0
+ */
+
+// セキュリティ: 直接アクセスを防止
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+/**
+ * ショートコード管理クラス
+ */
+class KTPWP_Shortcodes {
+
+    /**
+     * シングルトンインスタンス
+     *
+     * @var KTPWP_Shortcodes|null
+     */
+    private static $instance = null;
+
+    /**
+     * ユーザーログイン状況キャッシュ
+     *
+     * @var array
+     */
+    private $logged_in_users_cache = null;
+
+    /**
+     * 登録されたショートコード一覧
+     *
+     * @var array
+     */
+    private $registered_shortcodes = array();
+
+    /**
+     * シングルトンインスタンス取得
+     *
+     * @return KTPWP_Shortcodes
+     */
+    public static function get_instance() {
+        if (self::$instance === null) {
+            self::$instance = new self();
+        }
+        return self::$instance;
+    }
+
+    /**
+     * コンストラクタ
+     */
+    private function __construct() {
+        $this->init_hooks();
+    }
+
+    /**
+     * フック初期化
+     */
+    private function init_hooks() {
+        add_action( 'init', array( $this, 'register_shortcodes' ), 15 );
+        add_action( 'wp_enqueue_scripts', array( $this, 'maybe_enqueue_banner_rotator_assets' ) );
+        // ※Ajaxハンドラの登録は class-ktpwp-ajax.php 側でのみ行う
+    }
+
+    /**
+     * 中央バナーが複数件ある場合のみ、ローテーション用CSS/JSをWordPressの
+     * 正規のenqueue APIで登録する。
+     *
+     * 本文中に直接 <style>/<script> タグを出力すると、一部のキャッシュ/軽量化
+     * プラグイン（例: WP-Optimizeの「インラインCSS/JSの結合」機能）がタグごと
+     * 除去してしまうことがあるため、必ずこの経路で読み込ませること。
+     *
+     * @return void
+     */
+    public function maybe_enqueue_banner_rotator_assets() {
+        if ( ! is_user_logged_in() ) {
+            return;
+        }
+        if ( function_exists( 'ktpwp_should_hide_ktp_banner' ) && ktpwp_should_hide_ktp_banner() ) {
+            return;
+        }
+
+        $options = $this->get_central_banner_options();
+        if ( empty( $options ) ) {
+            $options = $this->get_legacy_banner_options();
+        }
+        $banners = ! empty( $options['banners'] ) && is_array( $options['banners'] ) ? $options['banners'] : array();
+        if ( count( $banners ) < 2 ) {
+            return;
+        }
+
+        $css = '.ktp-banner-rotator-item{width:100%;max-width:100%;box-sizing:border-box;transition:opacity .5s ease;}'
+            . '.ktp-banner-rotator-item:not(.is-active){position:absolute;top:0;left:0;opacity:0;visibility:hidden;pointer-events:none;}'
+            . '.ktp-banner-rotator-item.is-active{position:relative;opacity:1;visibility:visible;pointer-events:auto;}';
+
+        $js = 'function initKtpBannerRotator(el){'
+            . 'var items=el.querySelectorAll(".ktp-banner-rotator-item");'
+            . 'if(items.length<2){return;}'
+            . 'var interval=parseInt(el.getAttribute("data-interval"),10);'
+            . 'if(!isFinite(interval)||interval<2){interval=5;}'
+            . 'var i=0;'
+            . 'setInterval(function(){'
+            . 'items[i].classList.remove("is-active");'
+            . 'i=(i+1)%items.length;'
+            . 'items[i].classList.add("is-active");'
+            . '},interval*1000);'
+            . '}'
+            . 'document.querySelectorAll(".ktp-banner-rotator").forEach(initKtpBannerRotator);';
+
+        wp_register_style( 'ktpwp-banner-rotator', false, array(), KANTANPRO_PLUGIN_VERSION );
+        wp_enqueue_style( 'ktpwp-banner-rotator' );
+        wp_add_inline_style( 'ktpwp-banner-rotator', wp_strip_all_tags( $css ) );
+
+        wp_register_script( 'ktpwp-banner-rotator', false, array(), KANTANPRO_PLUGIN_VERSION, true );
+        wp_enqueue_script( 'ktpwp-banner-rotator' );
+        wp_add_inline_script( 'ktpwp-banner-rotator', $js );
+    }
+
+    /**
+     * ショートコード登録
+     */
+    public function register_shortcodes() {
+        $map = array(
+            'kantanAllTab'          => 'render_all_tabs',
+            'ktpwp_all_tab'         => 'render_all_tabs',
+            'kantanpro_ex'          => 'render_all_tabs',
+        );
+
+        foreach ( $map as $tag => $method ) {
+            if ( shortcode_exists( $tag ) ) {
+                continue;
+            }
+
+            add_shortcode( $tag, array( $this, $method ) );
+            $this->registered_shortcodes[] = $tag;
+        }
+
+        if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+            ktpwp_debug_log( 'KTPWP Shortcodes: Registered shortcodes - ' . implode( ', ', $this->registered_shortcodes ) );
+        }
+    }
+
+    /**
+     * 全タブショートコードの描画
+     *
+     * @param array $atts ショートコード属性
+     * @return string 描画されたHTML
+     */
+    public function render_all_tabs($atts = array()) {
+        // Ajaxリクエスト中（特に投稿保存時など）は、ショートコードの出力を抑制する
+        // これにより、JSONレスポンスが壊れるのを防ぐ
+        // ただし、このショートコード自体がAjaxでコンテンツを返すことを意図している場合は、この条件分岐は見直す必要がある
+        if (defined('DOING_AJAX') && DOING_AJAX) {
+            // WordPressの投稿保存処理など、特定のAjaxアクションを判定して分岐することも検討できる
+            // 例: if (defined('DOING_AJAX') && DOING_AJAX && isset($_POST['action']) && $_POST['action'] === 'editpost')
+            return '';
+        }
+
+        // ログイン状態と権限チェック
+        if (!is_user_logged_in()) { // ログインしているかチェック
+            return $this->render_login_error();
+        }
+        // 業務画面へのアクセス権限（編集者以上、または ktpwp_access）がなければ専用のエラーを表示する
+        if ( ! ktpwp_current_user_can_access() ) {
+            return $this->render_permission_error();
+        }
+
+        // 属性のデフォルト値設定
+        $atts = shortcode_atts(array(
+            'debug' => 'false',
+            'cache' => 'true',
+        ), $atts, 'kantanpro_ex');
+
+        // 画面 HTML を組み立て、最後に業務画面用の許可リスト（KTPWP_Kses）で絞って返す
+        $ktpwp_html = '';
+        $layout_attrs = class_exists( 'KTPWP_Settings' )
+            ? KTPWP_Settings::get_page_layout_wrapper_attributes( 0, array( 'ktpwp-shortcode-container' ) )
+            : 'class="ktpwp-page-layout ktpwp-shortcode-container"';
+        $ktpwp_html .= '<div ' . $layout_attrs . '>'; // コンテナ開始
+
+        try {
+            // 各種コンテンツの取得
+            // 組み立て中に直接出力されるもの（各タブの描画処理など）は、以前と同じ位置に差し込む
+            ob_start();
+            try {
+                $header_content = $this->get_header_content();
+                $tab_content = $this->get_tab_content();
+            } finally {
+                $ktpwp_html .= ob_get_clean();
+            }
+
+            // 有料版では KTP banner を表示しない（free では表示）
+            $hide_banner = function_exists( 'ktpwp_should_hide_ktp_banner' ) && ktpwp_should_hide_ktp_banner();
+            if ( ! $hide_banner ) {
+                // KantanProロゴヘッダーの上に外部プラグイン（例: ktp-banner）差し込み領域を用意
+                ob_start();
+                try {
+                    do_action( 'ktpwp_between_pagination_footer' );
+                } finally {
+                    $before_header_content = ob_get_clean();
+                }
+
+                // フック未登録時の互換フォールバック: ショートコード直接描画
+                if ( empty( $before_header_content ) && shortcode_exists( 'ktpwp_banner' ) ) {
+                    $before_header_content = do_shortcode( '[ktpwp_banner]' );
+                }
+                // さらに空の場合はオプション値から直接描画（最終フォールバック）
+                if ( empty( $before_header_content ) ) {
+                    $before_header_content = $this->render_ktp_banner_from_option();
+                }
+
+                if ( ! empty( $before_header_content ) ) {
+                    $ktpwp_html .= '<div class="ktp-before-header-banner" style="width:100%;max-width:100%;margin:0;text-align:center;box-sizing:border-box;">';
+                    $ktpwp_html .= wp_kses_post( $before_header_content );
+                    $ktpwp_html .= '</div>';
+                }
+            }
+
+            $ktpwp_html .= $header_content . $tab_content; // バッファに出力
+
+        } catch (Exception $e) {
+            if (defined('WP_DEBUG') && WP_DEBUG) {
+                ktpwp_debug_log('KTPWP Shortcode Error: ' . $e->getMessage());
+            }
+            $ktpwp_html .= '<div class="ktpwp-error">' . esc_html__('エラーが発生しました。', 'kantanpro') . '</div>'; // バッファに出力
+        }
+
+        $ktpwp_html .= '</div>'; // コンテナ終了
+        // kantanAllTab（ktpwp.php）と同じく、業務画面専用の許可リストで最終出力を絞る。
+        return KTPWP_Kses::business_screen( $ktpwp_html );
+    }
+
+    /**
+     * フック・[ktpwp_banner] 経由が空のときのバナー HTML（ktpwp.php の kantanAllTab からも利用）
+     *
+     * @return string
+     */
+    public function get_banner_fallback_html_after_hooks() {
+        if ( function_exists( 'ktpwp_should_hide_ktp_banner' ) && ktpwp_should_hide_ktp_banner() ) {
+            return '';
+        }
+        return $this->render_ktp_banner_from_option();
+    }
+
+    /**
+     * 設定値からバナーHTMLを生成する最終フォールバック。
+     * 優先順位:
+     * 1) KantanPro本体の中央バナー設定
+     * 2) 互換のための ktp-banner プラグイン設定
+     *
+     * @return string
+     */
+    private function render_ktp_banner_from_option() {
+        if ( function_exists( 'ktpwp_should_hide_ktp_banner' ) && ktpwp_should_hide_ktp_banner() ) {
+            return '';
+        }
+        $options = $this->get_central_banner_options();
+        if ( empty( $options ) ) {
+            $options = $this->get_legacy_banner_options();
+        }
+
+        if ( empty( $options ) || empty( $options['enabled'] ) ) {
+            return '';
+        }
+
+        $banners = ! empty( $options['banners'] ) && is_array( $options['banners'] ) ? $options['banners'] : array();
+        if ( count( $banners ) > 1 ) {
+            $rotation_interval = isset( $options['rotation_interval'] ) ? max( 2, min( 60, (int) $options['rotation_interval'] ) ) : 5;
+            return $this->build_banner_rotator_html( $banners, $rotation_interval );
+        }
+
+        $image_url = isset( $options['image_url'] ) ? esc_url( $options['image_url'] ) : '';
+        if ( '' === $image_url ) {
+            return '';
+        }
+
+        $link_url = isset( $options['link_url'] ) ? esc_url( $options['link_url'] ) : '';
+        $alt_text = isset( $options['alt_text'] ) ? esc_attr( $options['alt_text'] ) : '';
+        $target   = ! empty( $options['open_new_tab'] ) ? ' target="_blank" rel="noopener noreferrer"' : '';
+
+        $image_tag = '<img src="' . $image_url . '" alt="' . $alt_text . '" style="width:100%;max-width:100%;height:auto;display:block;vertical-align:top;" />';
+        if ( '' !== $link_url ) {
+            return '<div class="ktp-banner ktp-banner-fallback" style="width:100%;max-width:100%;box-sizing:border-box;"><a href="' . $link_url . '"' . $target . ' style="display:block;width:100%;line-height:0;">' . $image_tag . '</a></div>';
+        }
+
+        return '<div class="ktp-banner ktp-banner-fallback" style="width:100%;max-width:100%;box-sizing:border-box;">' . $image_tag . '</div>';
+    }
+
+    /**
+     * 複数バナーのローテーション表示HTMLを生成する。
+     * CSS/JSは maybe_enqueue_banner_rotator_assets() で別途enqueueする
+     * （本文中に直接 <style>/<script> を出力すると、一部のキャッシュ/軽量化
+     * プラグインにタグごと除去されることがあるため）。
+     *
+     * @param array $banners           バナー配列（image_url/link_url/alt_text）
+     * @param int   $rotation_interval ローテーション間隔（秒）
+     * @return string
+     */
+    private function build_banner_rotator_html( $banners, $rotation_interval ) {
+        $items = '';
+        foreach ( $banners as $index => $banner ) {
+            $image_url = isset( $banner['image_url'] ) ? esc_url( $banner['image_url'] ) : '';
+            if ( '' === $image_url ) {
+                continue;
+            }
+            $link_url  = isset( $banner['link_url'] ) ? esc_url( $banner['link_url'] ) : '';
+            $alt_text  = isset( $banner['alt_text'] ) ? esc_attr( $banner['alt_text'] ) : '';
+            $item_class = 'ktp-banner-rotator-item' . ( 0 === $index ? ' is-active' : '' );
+
+            $image_tag = '<img src="' . $image_url . '" alt="' . $alt_text . '" style="width:100%;max-width:100%;height:auto;display:block;vertical-align:top;" />';
+            if ( '' !== $link_url ) {
+                $image_tag = '<a href="' . $link_url . '" target="_blank" rel="noopener noreferrer" style="display:block;width:100%;line-height:0;">' . $image_tag . '</a>';
+            }
+            $items .= '<div class="' . $item_class . '">' . $image_tag . '</div>';
+        }
+
+        if ( '' === $items ) {
+            return '';
+        }
+
+        return '<div class="ktpwp-banner-rotator" data-interval="' . (int) $rotation_interval . '" style="position:relative;width:100%;max-width:100%;box-sizing:border-box;overflow:hidden;">' . $items . '</div>';
+    }
+
+    /**
+     * KantanPro本体の中央バナー設定を取得（リモート・公式フォールバック含む）
+     *
+     * 配布先で source_url を空のまま配布する場合、公式サイトの既定 JSON を自動取得する。
+     * 無効化: add_filter( 'kantanpro_auto_fetch_official_central_banner', '__return_false' );
+     * URL 差し替え: add_filter( 'kantanpro_official_central_banner_json_url', function () { return 'https://...'; } );
+     *
+     * @return array
+     */
+    private function get_central_banner_options() {
+        // WordPress.org 配布版では、中央バナーの取得・表示を一切しない（外部への通信も、画像の表示もしない）。
+        if ( function_exists( 'ktpwp_uses_self_hosted_updates' ) && ! ktpwp_uses_self_hosted_updates() ) {
+            return array(
+                'enabled'      => 0,
+                'image_url'    => '',
+                'link_url'     => '',
+                'alt_text'     => '',
+                'open_new_tab' => 1,
+            );
+        }
+
+        $options = get_option( 'ktpwp_central_banner_settings', array() );
+        if ( ! is_array( $options ) ) {
+            $options = array();
+        }
+
+        // 1) 明示の外部参照 URL（配布元の REST 等）
+        if ( ! empty( $options['source_url'] ) ) {
+            $remote_options = $this->fetch_remote_central_banner_options( $options['source_url'] );
+            if ( ! empty( $remote_options['image_url'] ) ) {
+                return $remote_options;
+            }
+        }
+
+        // 2) ローカルに画像があれば（配布先個別・配布元の直接保存）
+        // 画像が設定済みなら、無料版の広告仕様として enabled チェックの状態に関わらず表示する。
+        if ( ! empty( $options['image_url'] ) ) {
+            return array(
+                'enabled'      => 1,
+                'image_url'    => $options['image_url'],
+                'link_url'     => isset( $options['link_url'] ) ? $options['link_url'] : '',
+                'alt_text'     => isset( $options['alt_text'] ) ? $options['alt_text'] : '',
+                'open_new_tab' => 1,
+            );
+        }
+
+        // 3) 公式既定 JSON（不特定多数配布で各サイトに source_url を設定できない場合）
+        if ( $this->should_fetch_official_central_banner_feed( $options ) ) {
+            $official_url = apply_filters(
+                'kantanpro_official_central_banner_json_url',
+            );
+            if ( is_string( $official_url ) && '' !== $official_url ) {
+                $remote_options = $this->fetch_remote_central_banner_options( $official_url );
+                if ( ! empty( $remote_options['image_url'] ) ) {
+                    return $remote_options;
+                }
+            }
+        }
+
+        return array(
+            'enabled'      => ! empty( $options['enabled'] ) ? 1 : 0,
+            'image_url'    => isset( $options['image_url'] ) ? $options['image_url'] : '',
+            'link_url'     => isset( $options['link_url'] ) ? $options['link_url'] : '',
+            'alt_text'     => isset( $options['alt_text'] ) ? $options['alt_text'] : '',
+            'open_new_tab' => 1,
+        );
+    }
+
+    /**
+     * 公式サイトの既定バナー JSON を取りに行くか
+     *
+     * @param array $options ktpwp_central_banner_settings
+     * @return bool
+     */
+    private function should_fetch_official_central_banner_feed( $options ) {
+        // WordPress.org 配布版では開発元配信のバナーを一切取得しない
+        // （ガイドライン11: サイトへの広告の注入）。
+        unset( $options );
+        return false;
+    }
+
+    /**
+     * 外部URLから中央バナー設定を取得
+     *
+     * @param string $source_url JSON取得先URL
+     * @return array
+     */
+    private function fetch_remote_central_banner_options( $source_url ) {
+        $source_url = esc_url_raw( $source_url );
+        if ( '' === $source_url ) {
+            return array();
+        }
+        if ( function_exists( 'ktpwp_uses_self_hosted_updates' ) && ! ktpwp_uses_self_hosted_updates() ) {
+            return array();
+        }
+
+        // v2: enabled と image_url の不整合でキャッシュされた古い値を使わない
+        $cache_key = 'ktpwp_central_banner_remote_v2_' . md5( $source_url );
+        $cached    = get_transient( $cache_key );
+        if ( is_array( $cached ) ) {
+            return $cached;
+        }
+
+        $response = wp_remote_get(
+            $source_url,
+            array(
+                'timeout' => 5,
+            )
+        );
+        if ( is_wp_error( $response ) ) {
+            return array();
+        }
+
+        $status_code = wp_remote_retrieve_response_code( $response );
+        $body        = wp_remote_retrieve_body( $response );
+        if ( 200 !== (int) $status_code || '' === $body ) {
+            return array();
+        }
+
+        $json = json_decode( $body, true );
+        if ( ! is_array( $json ) ) {
+            return array();
+        }
+
+        $image_raw    = isset( $json['image_url'] ) ? esc_url_raw( $json['image_url'] ) : '';
+        $has_image    = '' !== $image_raw;
+        // 配信JSONで enabled が false でも image_url があれば表示する（REST・キャッシュの不整合対策）
+        $enabled_flag = ( ! empty( $json['enabled'] ) || $has_image ) ? 1 : 0;
+
+        // 複数バナー（ローテーション表示用）
+        $banners = array();
+        if ( ! empty( $json['banners'] ) && is_array( $json['banners'] ) ) {
+            foreach ( $json['banners'] as $banner_item ) {
+                if ( ! is_array( $banner_item ) || empty( $banner_item['image_url'] ) ) {
+                    continue;
+                }
+                $banners[] = array(
+                    'image_url' => esc_url_raw( $banner_item['image_url'] ),
+                    'link_url'  => isset( $banner_item['link_url'] ) ? esc_url_raw( $banner_item['link_url'] ) : '',
+                    'alt_text'  => isset( $banner_item['alt_text'] ) ? sanitize_text_field( $banner_item['alt_text'] ) : '',
+                );
+            }
+        }
+        $rotation_interval = isset( $json['rotation_interval'] ) ? absint( $json['rotation_interval'] ) : 5;
+        $rotation_interval = max( 2, min( 60, $rotation_interval ) );
+
+        $normalized = array(
+            'enabled'           => $enabled_flag,
+            'image_url'         => $image_raw,
+            'link_url'          => isset( $json['link_url'] ) ? esc_url_raw( $json['link_url'] ) : '',
+            'alt_text'          => isset( $json['alt_text'] ) ? sanitize_text_field( $json['alt_text'] ) : '',
+            'open_new_tab'      => 1,
+            'banners'           => $banners,
+            'rotation_interval' => $rotation_interval,
+        );
+
+        // 短時間キャッシュして配布先へのHTTP負荷を抑える
+        set_transient( $cache_key, $normalized, 5 * MINUTE_IN_SECONDS );
+
+        return $normalized;
+    }
+
+    /**
+     * 互換目的で ktp-banner プラグイン設定を取得
+     *
+     * @return array
+     */
+    private function get_legacy_banner_options() {
+        $options = get_option( 'ktpwp_banner_options', array() );
+        if ( ! is_array( $options ) ) {
+            return array();
+        }
+        return $options;
+    }
+
+    /**
+     * ヘッダーコンテンツ取得
+     *
+     * @return string ヘッダーHTML
+     */
+    private function get_header_content() {
+        global $current_user;
+
+        // 基本情報の取得
+        $plugin_name = esc_html(KANTANPRO_PLUGIN_NAME);
+        $plugin_version = esc_html(KANTANPRO_PLUGIN_VERSION);
+        $icon_img = $this->get_plugin_icon();
+
+        // ナビゲーション要素の生成
+        $logged_in_raw = $this->get_logged_in_users_display();
+
+        // 閲覧専用モーダルは user-avatars 内（flex 子）に置かないよう、ヘッダー直下へ分離
+        $logged_in_users_html     = $logged_in_raw;
+        $readonly_profile_suffix = '';
+        $modal_pos                = strpos( $logged_in_raw, '<div id="ktp-readonly-profile-modal"' );
+        if ( false !== $modal_pos ) {
+            $logged_in_users_html     = substr( $logged_in_raw, 0, $modal_pos );
+            $readonly_profile_suffix = substr( $logged_in_raw, $modal_pos );
+        }
+
+        $navigation_links = $this->get_navigation_links();
+
+        // ヘッダーHTML構築（PC・タブレット表示用）
+        $header_html = '<div class="ktpwp_header">';
+        $header_html .= '<div class="parent">';
+        $header_html .= '<div class="title ktp-header-title">' . $icon_img . $plugin_name . '</div>';
+        $header_html .= '<div class="version">v' . $plugin_version . '</div>';
+        $header_html .= '</div>';
+        $header_html .= '<div class="header-right-section">';
+        $header_html .= '<div class="navigation-links">' . $navigation_links . '</div>';
+        $header_html .= '<div class="user-avatars-section">' . $logged_in_users_html . '</div>';
+        $header_html .= '</div>';
+        $header_html .= '</div>';
+
+        return $header_html . $readonly_profile_suffix;
+    }
+
+    /**
+     * プラグインアイコン取得
+     *
+     * @return string アイコンIMGタグ
+     */
+    private function get_plugin_icon() {
+        $icon_url = function_exists( 'ktpwp_plugin_asset_url' )
+            ? ktpwp_plugin_asset_url( 'images/default/icon.png' )
+            : plugins_url( 'images/default/icon.png', KANTANPRO_PLUGIN_FILE );
+        $alt      = esc_attr(KANTANPRO_PLUGIN_NAME);
+
+        return '<button type="button" class="ktp-header-plugin-reload" title="' . esc_attr__( 'リロード', 'kantanpro' ) . '" aria-label="' . esc_attr__( 'リロード', 'kantanpro' ) . '" data-ktp-action="reload">'
+            . '<img src="' . esc_url($icon_url) . '" alt="' . $alt . '" class="ktp-header-plugin-icon" width="40" height="40" decoding="async" loading="eager">'
+            . '</button>';
+    }
+
+    /**
+     * ログイン中ユーザー表示の取得
+     *
+     * @return string ユーザー表示HTML
+     */
+    private function get_logged_in_users_display() {
+        global $current_user;
+
+        // 厳密なログイン状態確認
+        if (!is_user_logged_in() || !$current_user || $current_user->ID <= 0) {
+            return '';
+        }
+
+        // 全てのログイン中のスタッフを取得
+        $logged_in_staff = $this->get_logged_in_staff_users();
+        
+        if (empty($logged_in_staff)) {
+            return '';
+        }
+
+        $logged_in_users_html = '<div class="logged-in-staff-avatars">';
+        $current_user_id = get_current_user_id();
+        $can_edit_users = current_user_can( 'edit_users' );
+        
+        foreach ($logged_in_staff as $user) {
+            $nickname = get_user_meta($user->ID, 'nickname', true);
+            if (empty($nickname)) {
+                $nickname = $user->display_name ? $user->display_name : $user->user_login;
+            }
+            $nickname_esc = esc_attr($nickname);
+            $display_name_esc = esc_attr($user->display_name ? $user->display_name : $user->user_login);
+            $email_esc = esc_attr($user->user_email);
+            
+            // 現在のユーザーかどうかで表示を変更
+            $is_current = ( $current_user_id === (int) $user->ID );
+            $class = $is_current ? 'user_icon user_icon--current' : 'user_icon user_icon--staff';
+
+            // 自分は常に profile.php、他人は edit_users 権限がある場合のみ編集画面へ
+            if ( $is_current ) {
+                $profile_url = esc_url( admin_url( 'profile.php' ) );
+                $logged_in_users_html .= '<a class="ktp-avatar-trigger" href="' . $profile_url . '" title="' . $nickname_esc . '">'
+                    . get_avatar($user->ID, 32, '', '', array('class' => $class))
+                    . '</a>';
+            } elseif ( $can_edit_users ) {
+                $profile_link = get_edit_user_link( $user->ID );
+                if ( empty( $profile_link ) ) {
+                    $profile_link = admin_url( 'user-edit.php?user_id=' . (int) $user->ID );
+                }
+                $profile_url = esc_url( $profile_link );
+                $logged_in_users_html .= '<a class="ktp-avatar-trigger" href="' . $profile_url . '" title="' . $nickname_esc . '">'
+                    . get_avatar($user->ID, 32, '', '', array('class' => $class))
+                    . '</a>';
+            } else {
+                $role_label = in_array('administrator', (array) $user->roles, true) ? '管理者' : 'スタッフ';
+                $role_label_esc = esc_attr($role_label);
+                $logged_in_users_html .= '<button type="button" class="ktp-avatar-trigger ktp-avatar-trigger--other"'
+                    . ' title="' . $nickname_esc . '"'
+                    . ' data-name="' . $display_name_esc . '"'
+                    . ' data-email="' . $email_esc . '"'
+                    . ' data-role="' . $role_label_esc . '"'
+                    . ' data-ktp-action="readonly-profile">'
+                    . get_avatar($user->ID, 32, '', '', array('class' => $class))
+                    . '</button>';
+            }
+        }
+
+        $logged_in_users_html .= '</div>';
+
+        // 編集権限がないユーザー向けに、他人アバターは閲覧専用プロフィールを表示
+        if ( ! $can_edit_users ) {
+            $logged_in_users_html .= '<div id="ktp-readonly-profile-modal" class="ktp-readonly-profile-modal" hidden>'
+                . '<div class="ktp-readonly-profile-backdrop" data-close="1"></div>'
+                . '<div class="ktp-readonly-profile-panel" role="dialog" aria-modal="true" aria-label="スタッフプロフィール">'
+                . '<button type="button" class="ktp-readonly-profile-close" data-close="1" aria-label="閉じる">×</button>'
+                . '<div class="ktp-readonly-profile-title">スタッフプロフィール</div>'
+                . '<div class="ktp-readonly-profile-name"></div>'
+                . '<div class="ktp-readonly-profile-email"></div>'
+                . '<div class="ktp-readonly-profile-role"></div>'
+                . '<div class="ktp-readonly-profile-note">このプロフィールは表示専用です（編集不可）。</div>'
+                . '</div>'
+                . '</div>';
+
+            // 生の <script> を出さずフッターのスクリプトに載せる（wp.org ガイドライン）
+            ktpwp_add_inline_script( '(function(){'
+                . 'if(window.__ktpReadonlyProfileInit){return;} window.__ktpReadonlyProfileInit=true;'
+                . 'function ktpwpRelocateReadonlyModal(){'
+                . 'var m=document.getElementById("ktp-readonly-profile-modal");'
+                . 'if(m&&m.parentNode!==document.body){document.body.appendChild(m);}'
+                . '}'
+                . 'window.ktpwpRelocateReadonlyModal=ktpwpRelocateReadonlyModal;'
+                . 'if(document.readyState==="loading"){'
+                . 'document.addEventListener("DOMContentLoaded",ktpwpRelocateReadonlyModal);'
+                . '}else{ktpwpRelocateReadonlyModal();}'
+                . 'window.ktpwpCloseReadonlyProfile=function(){'
+                . 'var modal=document.getElementById("ktp-readonly-profile-modal");'
+                . 'if(modal){modal.hidden=true;}'
+                . '};'
+                . 'window.ktpwpOpenReadonlyProfile=function(trigger,e){'
+                . 'if(e){e.preventDefault();e.stopPropagation();}'
+                . 'ktpwpRelocateReadonlyModal();'
+                . 'var modal=document.getElementById("ktp-readonly-profile-modal");'
+                . 'if(!modal){return false;}'
+                . 'var name=trigger.getAttribute("data-name")||"";'
+                . 'var email=trigger.getAttribute("data-email")||"";'
+                . 'var role=trigger.getAttribute("data-role")||"";'
+                . 'var nameEl=modal.querySelector(".ktp-readonly-profile-name");'
+                . 'var emailEl=modal.querySelector(".ktp-readonly-profile-email");'
+                . 'var roleEl=modal.querySelector(".ktp-readonly-profile-role");'
+                . 'if(nameEl){nameEl.textContent=name;}'
+                . 'if(emailEl){emailEl.textContent=email;}'
+                . 'if(roleEl){roleEl.textContent=role;}'
+                . 'modal.hidden=false;'
+                . 'return false;'
+                . '};'
+                . 'document.addEventListener("click",function(e){'
+                . 'var closeTarget=e.target.closest("[data-close=\\"1\\"]");'
+                . 'if(closeTarget){window.ktpwpCloseReadonlyProfile();}'
+                . '});'
+                . 'document.addEventListener("keydown",function(e){if(e.key==="Escape"){window.ktpwpCloseReadonlyProfile();}});'
+                . '})();' );
+        }
+
+        return $logged_in_users_html;
+    }
+
+    /**
+     * ログイン中のスタッフユーザーを取得
+     *
+     * @return array ログイン中のスタッフユーザー配列
+     */
+    private function get_logged_in_staff_users() {
+        // アクティブなセッションを持つユーザーを取得
+        $users_with_sessions = get_users(array(
+            'meta_key' => 'session_tokens',
+            'meta_compare' => 'EXISTS',
+            'fields' => 'all'
+        ));
+        
+        $logged_in_staff = array();
+        
+        foreach ($users_with_sessions as $user) {
+            // セッションが有効かチェック
+            $sessions = get_user_meta($user->ID, 'session_tokens', true);
+            if (empty($sessions)) {
+                continue;
+            }
+            
+            $has_valid_session = false;
+            foreach ($sessions as $session) {
+                if (isset($session['expiration']) && $session['expiration'] > time()) {
+                    $has_valid_session = true;
+                    break;
+                }
+            }
+            
+            if (!$has_valid_session) {
+                continue;
+            }
+            
+            // スタッフ権限をチェック（ktpwp_access または管理者権限）
+            if ($this->is_staff_user($user)) {
+                $logged_in_staff[] = $user;
+            }
+        }
+
+        // 現在のユーザーはセッションメタやスタッフ権限検出に依存せず、ヘッダーアバターとして必ず含める
+        $current_user_id = get_current_user_id();
+        if ($current_user_id > 0) {
+            $exists_current = false;
+            foreach ($logged_in_staff as $staff_user) {
+                if ((int) $staff_user->ID === (int) $current_user_id) {
+                    $exists_current = true;
+                    break;
+                }
+            }
+            if (!$exists_current) {
+                $current_user = get_userdata($current_user_id);
+                if ($current_user) {
+                    $logged_in_staff[] = $current_user;
+                }
+            }
+        }
+        
+        // 現在のユーザーを末尾（右端）に並べ替え
+        usort($logged_in_staff, function($a, $b) {
+            $current_user_id = get_current_user_id();
+            if ($a->ID === $current_user_id) return 1;
+            if ($b->ID === $current_user_id) return -1;
+            return strcmp($a->display_name, $b->display_name);
+        });
+        
+        return $logged_in_staff;
+    }
+
+    /**
+     * スタッフユーザーかどうかを判定
+     *
+     * @param WP_User $user ユーザーオブジェクト
+     * @return bool スタッフかどうか
+     */
+    private function is_staff_user($user) {
+        // 管理者は常にスタッフ扱い
+        if (in_array('administrator', $user->roles)) {
+            return true;
+        }
+        
+        // ktpwp_access権限を持つユーザーをスタッフとして判定
+        return user_can($user->ID, 'ktpwp_access');
+    }
+
+    /**
+     * ナビゲーションリンク取得
+     *
+     * @return string ナビゲーションHTML
+     */
+    private function get_navigation_links() {
+        global $current_user;
+
+        // ログイン状態とセッション確認 (権限チェック部分を削除)
+        if (!is_user_logged_in() || !$current_user || $current_user->ID <= 0) {
+            return '';
+        }
+
+        // セッション有効性確認の改善
+        $user_sessions = WP_Session_Tokens::get_instance($current_user->ID);
+        if (!$user_sessions) {
+            if (defined('WP_DEBUG') && WP_DEBUG) {
+                ktpwp_debug_log('KTPWP Debug: get_navigation_links - WP_Session_Tokens::get_instance returned null for user ID: ' . $current_user->ID);
+            }
+            return '';
+        }
+
+        $all_sessions = $user_sessions->get_all();
+        if (empty($all_sessions)) {
+            if (defined('WP_DEBUG') && WP_DEBUG) {
+                ktpwp_debug_log('KTPWP Debug: get_navigation_links - No active sessions found for user ID: ' . $current_user->ID);
+            }
+            return '';
+        }
+
+        // 各種リンクの生成
+        $logout_url = esc_url(wp_logout_url());
+        $current_page_id = get_queried_object_id();
+        $update_url = esc_url(get_permalink($current_page_id));
+        $activation_key = esc_html($this->check_activation_key());
+
+        $links = array();
+        
+        // 外部リンクの定数化とセキュリティ強化
+        $external_links = array(
+            'official_site' => 'https://www.kantanpro.com/',
+            'features' => 'https://www.kantanpro.com/features/',
+            'community' => 'https://www.kantanpro.com/community/'
+        );
+
+        // 公式サイト（KantanPro）
+        $links[] = sprintf(
+            '<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>',
+            esc_url($external_links['official_site']),
+            esc_html( KANTANPRO_PLUGIN_NAME )
+        );
+        
+        // 詳細を表示（公式サイトの機能紹介ページ等。なければトップページ）
+        $links[] = sprintf(
+            '<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>',
+            esc_url($external_links['features']),
+            esc_html__('詳細を表示', 'kantanpro')
+        );
+        
+        // コミュニティ
+        $links[] = sprintf(
+            '<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>',
+            esc_url($external_links['community']),
+            esc_html__('コミュニティ', 'kantanpro')
+        );
+        
+        // ログアウト
+        $links[] = sprintf(
+            '<a href="%s" title="%s" style="display: inline-flex; align-items: center; gap: 4px; color: #0073aa; text-decoration: none;">%s</a>',
+            $logout_url,
+            esc_attr__('ログアウト', 'kantanpro'),
+            '<span class="material-symbols-outlined" style="font-size: 20px; vertical-align: middle;">logout</span>'
+        );
+        
+        // 更新
+        $links[] = sprintf(
+            '<a href="%s" title="%s" style="display: inline-flex; align-items: center; gap: 4px; color: #0073aa; text-decoration: none;">%s</a>',
+            $update_url,
+            esc_attr__('更新', 'kantanpro'),
+            '<span class="material-symbols-outlined" style="font-size: 20px; vertical-align: middle;">refresh</span>'
+        );
+        // アクティベーションキー（空文字列）
+        if (!empty($activation_key)) {
+            $links[] = $activation_key;
+        }
+        // ヘルプ（外部リンク）
+        $links[] = '<a href="https://www.kantanpro.com/docs" target="_blank" title="' . esc_attr__( 'ヘルプ', 'kantanpro' ) . '" style="display: inline-flex; align-items: center; gap: 4px; color: #0073aa; text-decoration: none;">' . KTPWP_SVG_Icons::get_icon('help', array('style' => 'font-size: 20px; vertical-align: middle;')) . '<span>' . esc_html__( 'ヘルプ', 'kantanpro' ) . '</span></a>';
+        // 設定（右端）
+        $links[] = sprintf(
+            '<a href="%s" title="%s" style="display: inline-flex; align-items: center; gap: 4px; color: #0073aa; text-decoration: none;">%s<span>%s</span></a>',
+            esc_url( admin_url( 'admin.php?page=ktpwp-general' ) ),
+            esc_attr__( '設定', 'kantanpro' ),
+            KTPWP_SVG_Icons::get_icon('settings', array('style' => 'font-size: 20px; vertical-align: middle;')),
+            esc_html__( '設定', 'kantanpro' )
+        );
+
+        return ' ' . implode(' ', $links);
+    }
+
+    /**
+     * アクティベーションキー確認
+     *
+     * @return string アクティベーションキー状態
+     */
+    private function check_activation_key() {
+        $activation_key = get_site_option('ktpwp_activation_key');
+        return empty($activation_key) ? '' : '';
+    }
+
+    /**
+     * タブコンテンツ取得
+     *
+     * @return string タブHTML
+     */
+    private function get_tab_content() {
+        $tab_name = $this->get_current_tab();
+
+        // 各タブコンテンツの初期化
+        $tab_contents = array(
+            'list' => '',
+            'order' => '',
+            'client' => '',
+            'service' => '',
+            'supplier' => '',
+            'info' => ''
+        );
+
+        // 現在のタブに応じてコンテンツを生成
+        switch ($tab_name) {
+            case 'list':
+                $tab_contents['list'] = $this->get_list_content($tab_name);
+                break;
+
+            case 'order':
+                $tab_contents['order'] = $this->get_order_content($tab_name);
+                break;
+
+            case 'client':
+                $tab_contents['client'] = $this->get_client_content($tab_name);
+                break;
+
+            case 'service':
+                $tab_contents['service'] = $this->get_service_content($tab_name);
+                break;
+
+            case 'supplier':
+                $tab_contents['supplier'] = $this->get_supplier_content($tab_name);
+                break;
+
+            case 'info':
+                $tab_contents['info'] = $this->get_info_content();
+                break;
+
+            default:
+                // デフォルトでリストタブを表示
+                $tab_name = 'list';
+                $tab_contents['list'] = $this->get_list_content($tab_name);
+                break;
+        }
+
+        // タブビューの生成
+        return $this->render_tabs_view(
+            $tab_contents['list'],
+            $tab_contents['order'],
+            $tab_contents['client'],
+            $tab_contents['service'],
+            $tab_contents['supplier'],
+            $tab_contents['info']
+        );
+    }
+
+    /**
+     * 現在のタブ名取得
+     *
+     * @return string タブ名
+     */
+    private function get_current_tab() {
+        // TabsView / kantanAllTab と同様に POST の tab_name を優先（フォーム送信後も正しいタブのコンテンツを生成する）
+        $tab_name = ktpwp_resolve_tab_name( 'list' );
+
+        // 許可されたタブ名のホワイトリスト
+        $allowed_tabs = array('list', 'order', 'client', 'service', 'supplier', 'info');
+
+        if (!in_array($tab_name, $allowed_tabs, true)) {
+            $tab_name = 'list';
+        }
+
+        return $tab_name;
+    }
+
+    /**
+     * リストコンテンツ取得
+     *
+     * @param string $tab_name タブ名
+     * @return string コンテンツHTML
+     */
+    private function get_list_content($tab_name) {
+        if (! ktpwp_current_user_can_access()) {
+            return $this->render_permission_error();
+        }
+        if (!class_exists('KTPWP_List_Class')) {
+            $this->load_required_class('class-ktpwp-tab-list.php');
+        }
+
+        if (class_exists('KTPWP_List_Class')) {
+            $list = new KTPWP_List_Class();
+            return $list->List_Tab_View($tab_name);
+        }
+
+        return $this->get_error_content('KTPWP_List_Class');
+    }
+
+    /**
+     * 受注コンテンツ取得
+     *
+     * @param string $tab_name タブ名
+     * @return string コンテンツHTML
+     */
+    private function get_order_content($tab_name) {
+        if (! ktpwp_current_user_can_access()) {
+            return $this->render_permission_error();
+        }
+        if (!class_exists('KTPWP_Order_Class')) {
+            $this->load_required_class('class-ktpwp-order-main.php');
+        }
+
+        if (class_exists('KTPWP_Order_Class')) {
+            $order = new KTPWP_Order_Class();
+            $content = $order->Order_Tab_View($tab_name);
+            return $content ?? '';
+        }
+
+        return $this->get_error_content('KTPWP_Order_Class');
+    }
+
+    /**
+     * 顧客コンテンツ取得
+     *
+     * @param string $tab_name タブ名
+     * @return string コンテンツHTML
+     */
+    private function get_client_content($tab_name) {
+        if (! ktpwp_current_user_can_access()) {
+            return $this->render_permission_error();
+        }
+        if (!class_exists('KTPWP_Client_Class')) {
+            $this->load_required_class('class-ktpwp-client.php');
+        }
+
+        if (class_exists('KTPWP_Client_Class')) {
+            $client = new KTPWP_Client_Class();
+
+            // 管理者権限がある場合のみテーブル操作 -> 編集者権限に変更
+            if (ktpwp_current_user_can_access()) {
+                $client->Create_Table($tab_name);
+                $client->Update_Table($tab_name);
+            }
+
+            return $client->View_Table($tab_name);
+        }
+
+        return $this->get_error_content('KTPWP_Client_Class');
+    }
+
+    /**
+     * サービスコンテンツ取得
+     *
+     * @param string $tab_name タブ名
+     * @return string コンテンツHTML
+     */
+    private function get_service_content($tab_name) {
+        if (! ktpwp_current_user_can_access()) {
+            return $this->render_permission_error();
+        }
+        if (!class_exists('KTPWP_Service_Class')) {
+            $this->load_required_class('class-ktpwp-service-main.php');
+        }
+
+        if (class_exists('KTPWP_Service_Class')) {
+            $service = new KTPWP_Service_Class();
+
+            // 管理者権限がある場合のみテーブル操作
+            if (current_user_can('manage_options')) {
+                $service->Create_Table($tab_name);
+                $service->Update_Table($tab_name);
+            }
+
+            return $service->View_Table($tab_name);
+        }
+
+        return $this->get_error_content('KTPWP_Service_Class');
+    }
+
+    /**
+     * 仕入先コンテンツ取得
+     *
+     * @param string $tab_name タブ名
+     * @return string コンテンツHTML
+     */
+    private function get_supplier_content($tab_name) {
+        if (! ktpwp_current_user_can_access()) {
+            return $this->render_permission_error();
+        }
+        if (!class_exists('KTPWP_Supplier_Class')) {
+            $this->load_required_class('class-ktpwp-tab-supplier.php');
+        }
+
+        if (class_exists('KTPWP_Supplier_Class')) {
+            $supplier = new KTPWP_Supplier_Class();
+
+            // 編集者権限がある場合のみテーブル操作
+            if (ktpwp_current_user_can_access()) {
+                $supplier->Create_Table($tab_name);
+                
+                if (ktpwp_request_method() === 'POST') {
+                    $supplier->Update_Table($tab_name);
+                }
+            }
+
+            return $supplier->View_Table($tab_name);
+        }
+
+        return $this->get_error_content('KTPWP_Supplier_Class');
+    }
+
+    /**
+     * 情報タブのコンテンツ取得
+     *
+     * @return string コンテンツHTML
+     */
+    private function get_info_content() {
+        if (! ktpwp_current_user_can_access()) {
+            return $this->render_permission_error();
+        }
+        if (!class_exists('KTPWP_Tab_Info')) {
+            $this->load_required_class('class-ktpwp-tab-info.php');
+        }
+        if (class_exists('KTPWP_Tab_Info')) {
+            $info = new KTPWP_Tab_Info();
+            return $info->render();
+        }
+        return '';
+    }
+
+    /**
+     * 設定コンテンツ取得
+     *
+     * @param string $tab_name タブ名
+     * @return string コンテンツHTML
+     */
+    private function get_setting_content($tab_name) {
+        // 設定タブは廃止されたため、廃止メッセージを返す
+        return '<div class="ktpwp-notice" style="padding: 20px; background: #f8f9fa; border: 1px solid #dee2e6; border-radius: 4px; margin: 20px 0;">
+            <h3 style="margin: 0 0 10px 0; color: #6c757d;">設定タブについて</h3>
+            <p style="margin: 0; color: #6c757d;">設定タブは廃止されました。ヘッダー画像などの設定は管理画面の「KantanPro設定」から行ってください。</p>
+        </div>';
+    }
+
+    /**
+     * 必要なクラスファイルを読み込み
+     *
+     * @param string $filename ファイル名
+     */
+    private function load_required_class($filename) {
+        $file_path = KANTANPRO_PLUGIN_DIR . 'includes/' . $filename;
+
+        if (file_exists($file_path)) {
+            require_once $file_path;
+        } else {
+            if (defined('WP_DEBUG') && WP_DEBUG) {
+                ktpwp_debug_log('KTPWP Error: Required class file not found - ' . $filename);
+            }
+        }
+    }
+
+    /**
+     * エラーコンテンツ取得
+     *
+     * @param string $class_name クラス名
+     * @return string エラーHTML
+     */
+    private function get_error_content($class_name) {
+        $message = sprintf(
+            /* translators: %s: クラス名 */
+            esc_html__('クラス %s が見つかりません。', 'kantanpro'),
+            esc_html($class_name)
+        );
+
+        return '<div class="ktpwp-error">' . $message . '</div>';
+    }
+
+    /**
+     * タブビューレンダリング
+     *
+     * @param string $list_content リストコンテンツ
+     * @param string $order_content 受注コンテンツ
+     * @param string $client_content 顧客コンテンツ
+     * @param string $service_content サービスコンテンツ
+     * @param string $supplier_content 仕入先コンテンツ
+     * @param string $info_content 情報タブのコンテンツ
+     * @return string タブビューHTML
+     */
+    private function render_tabs_view($list_content, $order_content, $client_content, $service_content, $supplier_content, $info_content) {
+        if (!class_exists('KTPWP_View_Tabs_Class')) {
+            $this->load_required_class('class-ktpwp-view-tab.php');
+        }
+
+        if (class_exists('KTPWP_View_Tabs_Class')) {
+            $view = new KTPWP_View_Tabs_Class();
+            return $view->TabsView($list_content, $order_content, $client_content, $service_content, $supplier_content, $info_content);
+        }
+
+        return $this->get_error_content('KTPWP_View_Tabs_Class');
+    }
+
+    /**
+     * ログインエラー表示
+     *
+     * @return string ログインエラーHTML
+     */
+    private function render_login_error() {
+        return '<div class="ktpwp-error">' . esc_html__('このコンテンツを表示するにはログインが必要です。', 'kantanpro') . '</div>';
+    }
+
+    /**
+     * 権限エラーメッセージ描画
+     *
+     * @return string エラーHTML
+     */
+    private function render_permission_error() {
+        return '<div class="ktpwp-error">' . esc_html__('このコンテンツを表示する権限がありません。', 'kantanpro') . '</div>';
+    }
+
+    /**
+     * Ajax: ログイン中ユーザー取得
+     */
+    public function ajax_get_logged_in_users() {
+        // 権限チェック（ログイン中スタッフの一覧を返すため、業務画面の権限を必須にする）
+        if ( ! ktpwp_current_user_can_access() ) {
+            wp_send_json_error( __( 'この操作を行う権限がありません。', 'kantanpro' ) );
+            return;
+        }
+
+        // Ajax以外からのアクセスは何も返さない
+        $requested_with = isset( $_SERVER['HTTP_X_REQUESTED_WITH'] )
+            ? strtolower( sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_REQUESTED_WITH'] ) ) )
+            : '';
+        if ( ! defined( 'DOING_AJAX' ) || ! DOING_AJAX || $requested_with !== 'xmlhttprequest' ) {
+            wp_die();
+        }
+
+        // キャッシュがある場合は使用
+        if ($this->logged_in_users_cache !== null) {
+            wp_send_json($this->logged_in_users_cache);
+        }
+
+        // ログイン中スタッフを取得
+        $logged_in_staff = $this->get_logged_in_staff_users();
+
+        $users_data = array();
+        foreach ($logged_in_staff as $user) {
+            $nickname = get_user_meta($user->ID, 'nickname', true);
+            if (empty($nickname)) {
+                $nickname = $user->display_name ? $user->display_name : $user->user_login;
+            }
+            
+            $users_data[] = array(
+                'id' => $user->ID,
+                'name' => esc_html($nickname) . 'さん',
+                'is_current' => (get_current_user_id() === $user->ID),
+                'avatar_url' => get_avatar_url($user->ID, array('size' => 32))
+            );
+        }
+
+        // キャッシュに保存（30秒）
+        $this->logged_in_users_cache = $users_data;
+        wp_cache_set('ktpwp_logged_in_staff', $users_data, '', 30);
+
+        wp_send_json($users_data);
+    }
+
+
+    /**
+     * 登録済みショートコード一覧取得
+     *
+     * @return array ショートコード名配列
+     */
+    public function get_registered_shortcodes() {
+        return $this->registered_shortcodes;
+    }
+
+    /**
+     * ショートコード存在チェック
+     *
+     * @param string $shortcode_name ショートコード名
+     * @return bool 存在するかどうか
+     */
+    public function shortcode_exists($shortcode_name) {
+        return in_array($shortcode_name, $this->registered_shortcodes, true);
+    }
+
+    /**
+     * ログイン中スタッフアバター表示の公開メソッド
+     *
+     * @return string ユーザー表示HTML
+     */
+    public function get_staff_avatars_display() {
+        return $this->get_logged_in_users_display();
+    }
+
+    /**
+     * デストラクタ
+     */
+    public function __destruct() {
+        // キャッシュクリア（必要に応じて）
+        $this->logged_in_users_cache = null;
+    }
+}

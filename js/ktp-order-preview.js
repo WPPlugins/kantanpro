@@ -1,0 +1,392 @@
+/**
+ * 受注書プレビューポップアップ機能
+ *
+ * @package KTPWP
+ * @since 1.0.0
+ */
+
+(function ($) {
+    'use strict';
+
+    // HTMLエンティティをデコードする関数
+    function decodeHtmlEntities(text) {
+        const textArea = document.createElement('textarea');
+        textArea.innerHTML = text;
+        return textArea.value;
+    }
+
+    // 依存関係チェック
+    $(document).ready(function() {
+        // ボタンクリックイベントを設定 - 最新データをAjaxで取得
+        $(document).on('click', '#orderPreviewButton', function(e) {
+            e.preventDefault();
+            
+            const orderId = $(this).data('order-id');
+            const $btn = $(this);
+            const defaultLabel = String($btn.data('default-label') || '受注書印刷');
+            const loadingLabel = String($btn.data('loading-label') || '読み込み中…');
+            
+            if (!orderId) {
+                console.error('[ORDER-PREVIEW] 受注書IDが見つかりません');
+                alert(ktpwpTranslate('受注書IDが見つかりません。'));
+                return;
+            }
+
+            $btn.prop('disabled', true).text(loadingLabel);
+            
+            // Ajaxで最新のプレビューデータを取得
+            $.ajax({
+                url: typeof ajaxurl !== 'undefined' ? ajaxurl : ((typeof ktpwp_ajax !== 'undefined' && ktpwp_ajax.ajax_url) || (typeof ajaxurl !== 'undefined' ? ajaxurl : '')),
+                type: 'POST',
+                data: {
+                    action: 'ktpwp_get_order_preview',
+                    order_id: orderId,
+                    nonce: typeof ktpwp_ajax_nonce !== 'undefined' ? ktpwp_ajax_nonce : 
+                          typeof ktpwp_ajax_object !== 'undefined' ? ktpwp_ajax_object.nonce : ''
+                },
+                success: function(response) {
+                    try {
+                        const result = typeof response === 'string' ? JSON.parse(response) : response;
+                        
+                        if (result.success && result.data && result.data.preview_html) {
+                            // プレビュー表示は行わず、取得した最新内容をそのまま印刷ダイアログへ渡す
+                            window.currentOrderInfo = {
+                                progress: result.data.progress,
+                                document_title: result.data.document_title
+                            };
+                            // 帳票 CSS は応答で別に届く（PHP から <style> を出さないため）。</head> の直前に戻す
+                            var previewHtml = String(result.data.preview_html);
+                            if (result.data.preview_css) {
+                                previewHtml = previewHtml.replace('</head>', function () {
+                                    return '<style>' + result.data.preview_css + '</style></head>';
+                                });
+                            }
+                            saveOrderPreviewAsPDF(orderId, previewHtml);
+                        } else {
+                            console.error('[ORDER-PREVIEW] プレビューデータの取得に失敗:', result);
+                            alert(ktpwpTranslate('プレビューデータの取得に失敗しました: ') + (result.data || 'エラー詳細不明'));
+                        }
+                    } catch (parseError) {
+                        console.error('[ORDER-PREVIEW] レスポンス解析エラー:', parseError);
+                        alert(ktpwpTranslate('プレビューデータの解析に失敗しました。'));
+                    }
+                },
+                error: function(xhr, status, error) {
+                    console.error('[ORDER-PREVIEW] Ajax エラー:', { status, error, responseText: xhr.responseText });
+                    alert(ktpwpTranslate('プレビューデータの取得中にエラーが発生しました: ') + error);
+                },
+                complete: function() {
+                    const $printBtn = $('#orderPreviewButton');
+                    const restoreLabel = String($printBtn.data('default-label') || '受注書印刷');
+                    $printBtn.prop('disabled', false).text(restoreLabel);
+                }
+            });
+        });
+    });
+
+    // 後方互換: 既存呼び出しがあっても直接印刷する
+    window.ktpwpShowOrderPreview = function (orderId, previewContent, orderInfo) {
+        window.currentOrderInfo = orderInfo || {};
+
+        if (!orderId) {
+            console.error('[ORDER PREVIEW] エラー: orderIdが見つかりません');
+            alert(ktpwpTranslate('受注書IDが見つかりません。'));
+            return;
+        }
+
+        if (!previewContent) {
+            console.error('[ORDER PREVIEW] エラー: previewContentが見つかりません');
+            alert(ktpwpTranslate('プレビュー内容が見つかりません。'));
+            return;
+        }
+
+        saveOrderPreviewAsPDF(orderId, previewContent);
+    };
+
+    // デバッグ用: Ajaxハンドラーのテスト関数
+    window.ktpwpTestOrderPreview = function(orderId) {
+        $.ajax({
+            url: typeof ajaxurl !== 'undefined' ? ajaxurl : ((typeof ktpwp_ajax !== 'undefined' && ktpwp_ajax.ajax_url) || (typeof ajaxurl !== 'undefined' ? ajaxurl : '')),
+            type: 'POST',
+            data: {
+                action: 'ktpwp_get_order_preview',
+                order_id: orderId,
+                nonce: typeof ktpwp_ajax_nonce !== 'undefined' ? ktpwp_ajax_nonce : 
+                      typeof ktpwp_ajax_object !== 'undefined' ? ktpwp_ajax_object.nonce : ''
+            },
+            success: function(response) {
+                console.log('[ORDER PREVIEW TEST] 成功:', response);
+            },
+            error: function(xhr, status, error) {
+                console.error('[ORDER PREVIEW TEST] エラー:', { status, error, responseText: xhr.responseText });
+            }
+        });
+    };
+    
+    // PDF保存機能 - 印刷ダイアログ経由でPDF保存
+    function saveOrderPreviewAsPDF(orderId, previewContent) {
+        const saveContent = previewContent || $('#ktp-order-preview-content').html();
+        
+        // ファイル名を要求された形式で生成
+        const filename = generateFilename(orderId);
+        
+        // 現在のページで直接印刷する方法
+        printOrderPreviewDirect(saveContent, filename, orderId);
+    }
+
+    // 現在のページで直接印刷する方法（隠しiframeで印刷し、タブを増やさない）
+    function printOrderPreviewDirect(content, filename, orderId) {
+        const printHTML = createPrintableHTML(content, orderId);
+        const safeBaseTitle = sanitizeFilename(filename || '受注書');
+        const safeTitle = safeBaseTitle + '.pdf';
+
+        const iframe = document.createElement('iframe');
+        iframe.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
+        document.body.appendChild(iframe);
+
+        let cleanupDone = false;
+        const cleanup = function() {
+            if (cleanupDone) return;
+            cleanupDone = true;
+            setTimeout(function() {
+                try { document.body.removeChild(iframe); } catch(_) {}
+            }, 300);
+        };
+
+        let printed = false;
+        const triggerPrint = function() {
+            if (printed) return;
+            printed = true;
+            try {
+                const frameWin = iframe.contentWindow || iframe;
+                frameWin.focus();
+                frameWin.onafterprint = cleanup;
+                setTimeout(function() {
+                    try { frameWin.print(); } catch(e) { cleanup(); }
+                }, 50);
+            } catch (e) {
+                cleanup();
+            }
+        };
+
+        try {
+            const frameDoc = (iframe.contentDocument || iframe.contentWindow.document);
+            iframe.onload = function() {
+                try {
+                    const d = iframe.contentDocument || iframe.contentWindow.document;
+                    // タイトルを設定
+                    if (d) {
+                        if (d.title !== undefined) {
+                            d.title = safeTitle;
+                        } else if (d.head) {
+                            const t = d.createElement('title');
+                            t.textContent = safeTitle;
+                            d.head.appendChild(t);
+                        }
+                    }
+                } catch (_) {}
+                triggerPrint();
+            };
+            frameDoc.open();
+            frameDoc.write(printHTML);
+            frameDoc.close();
+        } catch (e) {
+            console.error('[ORDER PREVIEW] iframe印刷処理に失敗:', e);
+            cleanup();
+        }
+
+        // 念のためのタイムアウトクリーンアップ
+        setTimeout(cleanup, 10000);
+    }
+
+    // ファイル名生成関数
+    function sanitizeFilename(value) {
+        // 印刷をPDF保存した際のファイル名には禁止文字が含まれうるためサニタイズする
+        // 例: macOS/Windowsでコロン（: / ：）等が問題になり、ブラウザがフォールバック名を使うことがある
+        return String(value)
+            .replace(/[\u0000-\u001F\/\\:\uFF1A*\?"<>\|]/g, '-')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function generateFilename(orderId) {
+        // 現在の日付を取得（YYYYMMDD形式）
+        const currentDate = new Date();
+        const year = currentDate.getFullYear();
+        const month = String(currentDate.getMonth() + 1).padStart(2, '0');
+        const day = String(currentDate.getDate()).padStart(2, '0');
+        const dateString = `${year}${month}${day}`;
+        
+        // 帳票タイトルを取得（デフォルトは受注書）
+        const documentTitle = (window.currentOrderInfo && window.currentOrderInfo.document_title) 
+            ? window.currentOrderInfo.document_title 
+            : '受注書';
+        
+        // ファイル名生成: {タイトル}_ID{id}_{発行日}.pdf
+        const rawFilename = `${documentTitle}_ID${orderId}_${dateString}`;
+        return sanitizeFilename(rawFilename);
+    }
+
+    // 印刷可能なHTMLを生成（PDF最適化）
+    function createPrintableHTML(content, orderId) {
+        return `<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>受注書 ID ${orderId}</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            font-family: "Noto Sans JP", "Hiragino Kaku Gothic ProN", "Yu Gothic", Meiryo, sans-serif;
+            font-size: 12px;
+            line-height: 1.4;
+            color: #333;
+            background: white;
+            padding: 20px;
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
+        }
+        .page-container {
+            width: 210mm;
+            max-width: 210mm;
+            margin: 0 auto;
+            background: white;
+            padding: 50px;
+        }
+        /* ページ区切り処理 */
+        div[style*="page-break-before: always"] {
+            page-break-before: always;
+        }
+        @page {
+            size: A4;
+            margin: 50px;
+        }
+        @media print {
+            body { 
+                margin: 0; 
+                padding: 0;
+                background: white;
+            }
+            .page-container {
+                box-shadow: none;
+                margin: 0;
+                padding: 0;
+                width: auto;
+                max-width: none;
+            }
+            .no-print, .pdf-instructions { 
+                display: none !important; 
+            }
+        }
+        /* フォント最適化 */
+        h1, h2, h3, h4, h5, h6 {
+            font-weight: bold;
+        }
+        /* 色の保持 */
+        * {
+            -webkit-print-color-adjust: exact !important;
+            color-adjust: exact !important;
+            print-color-adjust: exact !important;
+        }
+    </style>
+</head>
+<body>
+    <div class="page-container">
+        ${content}
+    </div>
+</body>
+</html>`;
+    }
+
+    // 保存メッセージ表示関数
+    function showSaveMessage(message) {
+        // 既存のメッセージがあれば削除
+        $('#ktp-save-message').remove();
+        
+        // メッセージ要素を作成
+        const messageHtml = `
+            <div id="ktp-save-message" style="
+                position: fixed;
+                top: 20px;
+                right: 20px;
+                background: #4caf50;
+                color: white;
+                padding: 15px 20px;
+                border-radius: 4px;
+                box-shadow: 0 2px 10px rgba(0,0,0,0.2);
+                z-index: 10001;
+                max-width: 300px;
+                word-wrap: break-word;
+            ">
+                ${message}
+            </div>
+        `;
+        
+        $('body').append(messageHtml);
+        
+        // 5秒後に自動で消去
+        setTimeout(function() {
+            $('#ktp-save-message').fadeOut(300, function() {
+                $(this).remove();
+            });
+        }, 5000);
+    }
+
+    // ポップアップブロック通知関数
+    function showPopupBlockedMessage() {
+        // 既存のメッセージがあれば削除
+        $('#ktp-popup-blocked-message').remove();
+        
+        // メッセージ要素を作成
+        const messageHtml = `
+            <div id="ktp-popup-blocked-message" style="
+                position: fixed;
+                top: 50%;
+                left: 50%;
+                transform: translate(-50%, -50%);
+                background: #ff9800;
+                color: white;
+                padding: 20px 25px;
+                border-radius: 8px;
+                box-shadow: 0 4px 20px rgba(0,0,0,0.3);
+                z-index: 10002;
+                max-width: 400px;
+                text-align: center;
+                word-wrap: break-word;
+            ">
+                <div style="font-size: 18px; font-weight: bold; margin-bottom: 10px;">
+                    ⚠️ ポップアップがブロックされました
+                </div>
+                <div style="margin-bottom: 15px;">
+                    ブラウザの設定でポップアップを許可してから再度お試しください。
+                </div>
+                <button onclick="$('#ktp-popup-blocked-message').remove();" style="
+                    background: white;
+                    color: #ff9800;
+                    border: none;
+                    padding: 8px 16px;
+                    border-radius: 4px;
+                    cursor: pointer;
+                    font-weight: bold;
+                ">
+                    閉じる
+                </button>
+            </div>
+        `;
+        
+        $('body').append(messageHtml);
+        
+        // 10秒後に自動で消去
+        setTimeout(function() {
+            $('#ktp-popup-blocked-message').fadeOut(300, function() {
+                $(this).remove();
+            });
+        }, 10000);
+    }
+
+})(jQuery);

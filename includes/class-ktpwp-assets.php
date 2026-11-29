@@ -1,0 +1,1185 @@
+<?php
+/**
+ * アセット管理クラス
+ *
+ * プラグインのCSS・JavaScriptファイルの読み込みを管理
+ *
+ * @package KTPWP
+ * @since 1.0.0
+ */
+
+// セキュリティ: 直接アクセスを防止
+if ( ! defined( 'ABSPATH' ) ) {
+    exit;
+}
+
+/**
+ * アセット管理クラス
+ */
+class KTPWP_Assets {
+
+    /**
+     * CSSファイルリスト
+     *
+     * @var array
+     */
+    private $styles = array();
+
+    /**
+     * JavaScriptファイルリスト
+     *
+     * @var array
+     */
+    private $scripts = array();
+
+    /**
+     * コンストラクタ
+     */
+    public function __construct() {
+        $this->setup_assets();
+    }
+
+    /**
+     * 初期化
+     */
+    public function init() {
+        $this->init_hooks();
+        // 翻訳ドメインのロードをinitフックで実行
+        add_action( 'init', array( $this, 'load_textdomain_late' ) );
+    }
+
+    /**
+     * フック初期化
+     */
+    private function init_hooks() {
+        add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_frontend_assets' ) );
+        add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_admin_assets' ) );
+        add_action( 'wp_head', array( $this, 'add_preload_links' ), 1 );
+        // 生の <script> を wp_head に出さず、スクリプトキューに載せる（wp.org ガイドライン）。
+        // head で、かつプラグインの他スクリプトより前に実行される必要があるので、
+        // src を持たない専用ハンドルを head に登録して inline で載せる。
+        add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_console_silencer' ), 1 );
+        add_action( 'wp_head', array( $this, 'output_ajax_config' ), 99 );
+        add_action( 'wp_footer', array( $this, 'output_ajax_config_fallback' ), 1 );
+        // 生の <style> を出さず、スタイルキューに載せる（wp.org ガイドライン）。
+        add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_svg_icon_styles' ), 20 );
+        // 干渉する他プラグインのフロント JS/CSS を KantanPro ページでのみ除外
+        // （Gomoku Game 等が $(document) に張る委譲や MutationObserver が
+        //   サービス／協力会社タブのメモ欄操作をフリーズさせる事象への対策）
+        add_action( 'wp_enqueue_scripts', array( $this, 'dequeue_interfering_assets' ), 999 );
+    }
+
+    /**
+     * 干渉する他プラグインのフロントエンド JS/CSS を KantanPro 表示ページで除外する
+     *
+     * 既知の干渉プラグインが $(document) への委譲や document.body への
+     * MutationObserver を張ることで、KantanPro のフォーム入力でブラウザが
+     * フリーズする事象を防止する。
+     *
+     * 除外対象は `ktpwp_interfering_asset_handles` フィルターで拡張可能。
+     * 無効化したい場合は wp-config.php で下記を定義:
+     *   define( 'KANTANPRO_DISABLE_INTERFERENCE_GUARD', true );
+     */
+    public function dequeue_interfering_assets() {
+        if ( defined( 'KANTANPRO_DISABLE_INTERFERENCE_GUARD' ) && KANTANPRO_DISABLE_INTERFERENCE_GUARD ) {
+            return;
+        }
+        if ( ! $this->should_enqueue_frontend_assets() ) {
+            return;
+        }
+
+        // 既知の干渉プラグインのハンドル一覧
+        // - gomoku-game / gomoku-style : Gomoku Game プラグイン（全ページで初期化する document 委譲と body への MutationObserver を張る）
+        $default_handles = array(
+            // Gomoku Game
+            'gomoku-game',
+            'gomoku-style',
+        );
+
+        /**
+         * 干渉プラグインのアセットハンドル一覧をフィルターで拡張可能にする
+         *
+         * @param array $handles 除外対象のハンドル名配列
+         */
+        $handles = apply_filters( 'ktpwp_interfering_asset_handles', $default_handles );
+
+        if ( ! is_array( $handles ) || empty( $handles ) ) {
+            return;
+        }
+
+        foreach ( $handles as $handle ) {
+            $handle = (string) $handle;
+            if ( $handle === '' ) {
+                continue;
+            }
+            if ( wp_script_is( $handle, 'enqueued' ) || wp_script_is( $handle, 'registered' ) ) {
+                wp_dequeue_script( $handle );
+                wp_deregister_script( $handle );
+            }
+            if ( wp_style_is( $handle, 'enqueued' ) || wp_style_is( $handle, 'registered' ) ) {
+                wp_dequeue_style( $handle );
+                wp_deregister_style( $handle );
+            }
+        }
+
+        if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+            ktpwp_debug_log( 'KTPWP Assets: Interfering assets dequeued on KantanPro page: ' . implode( ', ', $handles ) );
+        }
+    }
+
+    /**
+     * 現在の表示ページが KantanPro のショートコードを含むかどうかを判定
+     *
+     * @return bool
+     */
+    /**
+     * フロントで KantanPro の CSS/JS を読み込むか（テーマや子テーマで拡張可能）
+     *
+     * @return bool
+     */
+    private function should_enqueue_frontend_assets() {
+        $load = function_exists( 'ktpwp_is_frontend_kantanpro_app_page' )
+            ? ktpwp_is_frontend_kantanpro_app_page()
+            : false;
+
+        return (bool) apply_filters( 'ktpwp_should_enqueue_frontend_assets', $load, $this );
+    }
+
+    /**
+     * 管理画面で KantanPro の CSS/JS を読み込む画面か
+     *
+     * @param string $hook_suffix admin_enqueue_scripts の第1引数。
+     * @return bool
+     */
+    private function is_kantanpro_admin_screen( $hook_suffix ) {
+        $hook_suffix = (string) $hook_suffix;
+        if ( $hook_suffix === 'toplevel_page_ktpwp-general' ) {
+            return true;
+        }
+        if ( strpos( $hook_suffix, 'ktpwp-general_page_' ) === 0 ) {
+            return true;
+        }
+        // 旧ハンドル名や他プラグイン連携で使われる可能性のあるパターン
+        if ( strpos( $hook_suffix, 'kantanpro_page_' ) === 0 ) {
+            return true;
+        }
+        if ( $hook_suffix === 'woocommerce_page_ktpwp-woocommerce-sync' ) {
+            return true;
+        }
+        return (bool) apply_filters( 'ktpwp_is_kantanpro_admin_screen', false, $hook_suffix, $this );
+    }
+
+    /**
+     * KTPWP プラグインの console.log を抑制
+     *
+     * 数百箇所の console.log が大量出力されると、DevTools を開いた状態で
+     * ブラウザのメインスレッドがブロックされ、メモ欄クリック時等にフリーズする。
+     * WP_DEBUG の値に関わらず、デフォルトで KTPWP プレフィックス付きログを無効化。
+     *
+     * 開発時にログを復活させたい場合は、以下のいずれかで有効化できる:
+     * 1. ブラウザのコンソールで `localStorage.setItem('ktpwp_console_debug','1')` を実行
+     * 2. URL パラメータに `?ktpdebug=1` を付加
+     * 3. wp-config.php に `define('KANTANPRO_VERBOSE_CONSOLE', true);` を定義
+     *
+     * console.error / console.warn は常に通すので、エラー検出は可能。
+     */
+    public function enqueue_console_silencer() {
+        if ( ! $this->should_enqueue_frontend_assets() ) {
+            return;
+        }
+        // 明示的に verbose を有効化している場合のみスキップ
+        if ( defined( 'KANTANPRO_VERBOSE_CONSOLE' ) && KANTANPRO_VERBOSE_CONSOLE ) {
+            return;
+        }
+
+        // 他のスクリプトより先に効かせたいので head で読み込む
+        wp_enqueue_script( 'ktp-console-silencer', KANTANPRO_PLUGIN_URL . 'js/ktp-console-silencer.js', array(), KANTANPRO_PLUGIN_VERSION, false );
+    }
+
+    /**
+     * アセット設定
+     */
+    private function setup_assets() {
+        $this->setup_styles();
+        $this->setup_scripts();
+    }
+
+    /**
+     * CSSファイル設定
+     */
+    private function setup_styles() {
+        $this->styles = array(
+            'ktpwp-css' => array(
+                'src'    => 'css/styles.css',
+                'deps'   => array(),
+                'ver'    => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'css/styles.css' ),
+                'media'  => 'all',
+                'admin'  => false,
+            ),
+            'ktp-styles-fixed' => array(
+                'src'    => 'css/styles-fixed.css',
+                'deps'   => array( 'ktpwp-css' ),
+                'ver'    => KTPWP_PLUGIN_VERSION,
+                'media'  => 'all',
+                'admin'  => false,
+            ),
+            // 以前はインラインの onmouseover / onmouseout で付けていたホバー表現
+            'ktpwp-hover-effects' => array(
+                'src'    => 'css/ktp-hover-effects.css',
+                'deps'   => array( 'ktpwp-css', 'ktp-styles-fixed' ),
+                'ver'    => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'css/ktp-hover-effects.css' ),
+                'media'  => 'all',
+                'admin'  => false,
+            ),
+            'ktpwp-progress-select' => array(
+                'src'    => 'css/progress-select.css',
+                'deps'   => array( 'ktpwp-css', 'ktp-styles-fixed' ),
+                'ver'    => KTPWP_PLUGIN_VERSION,
+                'media'  => 'all',
+                'admin'  => false,
+            ),
+            'ktpwp-setting-tab' => array(
+                'src'    => 'css/ktp-setting-tab.css',
+                'deps'   => array( 'ktpwp-css' ),
+                'ver'    => KTPWP_PLUGIN_VERSION,
+                'media'  => 'all',
+                'admin'  => false,
+            ),
+            'ktpwp-admin-settings' => array(
+                'src'    => 'css/ktp-admin-settings.css',
+                'deps'   => array(),
+                'ver'    => KTPWP_PLUGIN_VERSION,
+                'media'  => 'all',
+                'admin'  => true,
+            ),
+            // アイコンは同梱の SVG を使用する。外部フォント CDN は登録しない。
+        );
+    }
+
+    /**
+     * JavaScriptファイル設定
+     */
+    private function setup_scripts() {
+        $this->scripts = array(
+            'ktpwp-js' => array(
+                'src'       => 'js/ktp-js.js',
+                'deps'      => array( 'jquery' ),
+                'ver'       => KTPWP_PLUGIN_VERSION,
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwpDebugMode',
+                    'data'   => $this->get_debug_mode(),
+                ),
+            ),
+            'ktp-order-inline-projectname' => array(
+                'src'       => 'js/ktp-order-inline-projectname.js',
+                'deps'      => array( 'jquery' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-order-inline-projectname.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwp_inline_edit_nonce',
+                    'data'   => static function () {
+                        $can_edit = current_user_can( 'manage_options' )
+                            || current_user_can( 'ktpwp_access' )
+                            || ktpwp_current_user_can_access();
+
+                        return array(
+                            'ajax_url' => admin_url( 'admin-ajax.php' ),
+                            'nonce'    => $can_edit ? wp_create_nonce( 'ktpwp_update_project_name' ) : '',
+                        );
+                    },
+                ),
+            ),
+            'ktp-supplier-selector' => array(
+                'src'       => 'js/ktp-supplier-selector.js',
+                'deps'      => array( 'jquery' ),
+                'ver'       => KTPWP_PLUGIN_VERSION,
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwp_ajax_object',
+                    'data'   => array(
+                        'ajax_url' => admin_url( 'admin-ajax.php' ),
+                        'nonce'    => wp_create_nonce( 'ktpwp_ajax_nonce' ),
+                    ),
+                ),
+            ),
+            'ktp-cost-items' => array(
+                'src'       => 'js/ktp-cost-items.js',
+                'deps'      => array( 'jquery', 'jquery-ui-sortable', 'ktp-supplier-selector' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-cost-items.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwp_ajax_object',
+                    'data'   => array(
+                        'ajax_url' => admin_url( 'admin-ajax.php' ),
+                        'nonce'    => wp_create_nonce( 'ktpwp_ajax_nonce' ),
+                    ),
+                ),
+            ),
+            'ktp-email-attachment-warnings' => array(
+                'src'       => 'js/ktp-email-attachment-warnings.js',
+                'deps'      => array(),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-email-attachment-warnings.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            'ktp-purchase-order-email' => array(
+                'src'       => 'js/ktp-purchase-order-email.js',
+                'deps'      => array( 'jquery', 'ktp-cost-items', 'ktp-email-attachment-warnings', 'ktp-print-iframe' ),
+                'ver'       => KTPWP_PLUGIN_VERSION,
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwp_ajax_object',
+                    'data'   => array(
+                        'ajax_url' => admin_url( 'admin-ajax.php' ),
+                        'nonce'    => wp_create_nonce( 'ktpwp_ajax_nonce' ),
+                    ),
+                ),
+            ),
+            'ktp-invoice-items' => array(
+                'src'       => 'js/ktp-invoice-items.js',
+                'deps'      => array( 'jquery', 'jquery-ui-sortable' ),
+                'ver'       => KTPWP_PLUGIN_VERSION,
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwp_ajax_object',
+                    'data'   => array(
+                        'ajax_url' => admin_url( 'admin-ajax.php' ),
+                        'nonce'    => wp_create_nonce( 'ktpwp_ajax_nonce' ),
+                    ),
+                ),
+            ),
+            'ktp-service-selector' => array(
+                'src'       => 'js/ktp-service-selector.js',
+                'deps'      => array( 'jquery', 'ktp-invoice-items' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-service-selector.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwp_service_ajax_object',
+                    'data'   => array(
+                        'ajax_url' => admin_url( 'admin-ajax.php' ),
+                        'nonce'    => wp_create_nonce( 'ktpwp_ajax_nonce' ),
+                    ),
+                ),
+            ),
+            'ktp-calculation-monitor' => array(
+                'src'       => 'js/ktp-calculation-monitor.js',
+                'deps'      => array( 'jquery', 'ktp-invoice-items', 'ktp-cost-items' ),
+                'ver'       => KTPWP_PLUGIN_VERSION,
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            'ktp-email-popup' => array(
+                'src'       => 'js/ktp-email-popup.js',
+                'deps'      => array( 'jquery', 'ktp-email-attachment-warnings' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-email-popup.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwp_ajax_object',
+                    'data'   => array(
+                        'ajax_url' => admin_url( 'admin-ajax.php' ),
+                        'nonce'    => wp_create_nonce( 'ktpwp_ajax_nonce' ),
+                    ),
+                ),
+            ),
+            'ktp-order-preview' => array(
+                'src'       => 'js/ktp-order-preview.js',
+                'deps'      => array( 'jquery', 'ktp-svg-icons' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-order-preview.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            'ktpwp-delivery-dates' => array(
+                'src'       => 'js/ktp-delivery-dates.js',
+                'deps'      => array( 'jquery' ),
+                'ver'       => KTPWP_PLUGIN_VERSION,
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwp_ajax_vars',
+                    'data'   => array(
+                        'ajax_url' => admin_url( 'admin-ajax.php' ),
+                        'nonce'    => wp_create_nonce( 'ktpwp_ajax_nonce' ),
+                        'settings' => array(
+                            'delivery_warning_days' => KTPWP_Settings::get_delivery_warning_days(),
+                        ),
+                    ),
+                ),
+            ),
+            'ktp-client-delete-popup' => array(
+                'src'       => 'js/ktp-client-delete-popup.js',
+                'deps'      => array( 'jquery' ),
+                'ver'       => KTPWP_PLUGIN_VERSION,
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            'ktp-svg-icons' => array(
+                'src'       => 'js/ktp-svg-icons.js',
+                'deps'      => array( 'jquery' ),
+                'ver'       => KTPWP_PLUGIN_VERSION,
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            'ktpwp-number-format' => array(
+                'src'       => 'js/ktp-number-format.js',
+                'deps'      => array(),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-number-format.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            // data-ktp-* 属性で動く委譲イベント処理（以前は HTML のインライン onclick など）
+            'ktp-delegated-actions' => array(
+                'src'       => 'js/ktp-delegated-actions.js',
+                'deps'      => array(),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-delegated-actions.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            // 宛名印刷ボタンの onclick から呼ぶ関数（以前は各タブのインライン <script>）
+            'ktp-atena-label-buttons' => array(
+                'src'       => 'js/ktp-atena-label-buttons.js',
+                'deps'      => array(),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-atena-label-buttons.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            'ktp-atena-print' => array(
+                'src'       => 'js/ktp-atena-print.js',
+                'deps'      => array(),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-atena-print.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwpAtenaPrintSettings',
+                    'data'   => function () {
+                        if ( ! class_exists( 'KTPWP_Pdf_Document_Settings' ) ) {
+                            return array();
+                        }
+                        $position = KTPWP_Pdf_Document_Settings::resolve_atena_label_position();
+
+                        return array(
+                            'labelDrag' => array(
+                                'enabled'  => current_user_can( 'manage_options' ),
+                                'ajaxUrl'  => admin_url( 'admin-ajax.php' ),
+                                'nonce'    => wp_create_nonce( 'ktpwp_ajax_nonce' ),
+                                'action'   => 'ktpwp_update_atena_label_position',
+                                'min'      => KTPWP_Pdf_Document_Settings::ATENA_LABEL_POSITION_MM_MIN,
+                                'max'      => KTPWP_Pdf_Document_Settings::ATENA_LABEL_POSITION_MM_MAX,
+                                'baseTop'  => KTPWP_Pdf_Document_Settings::ATENA_LABEL_BASE_TOP_MM,
+                                'baseLeft' => KTPWP_Pdf_Document_Settings::ATENA_LABEL_BASE_LEFT_MM,
+                                'topMm'    => (int) $position['top_mm'],
+                                'leftMm'   => (int) $position['left_mm'],
+                            ),
+                        );
+                    },
+                ),
+            ),
+            'ktp-print-iframe' => array(
+                'src'       => 'js/ktp-print-iframe.js',
+                'deps'      => array(),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-print-iframe.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            'ktp-client-invoice' => array(
+                'src'       => 'js/ktp-client-invoice.js',
+                'deps'      => array( 'jquery', 'ktp-svg-icons' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-client-invoice.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwpClientInvoice',
+                    'data'   => function () {
+                        $design_options = get_option( 'ktpwp_design_settings', array() );
+                        $pdf_export     = class_exists( 'KTPWP_Pdf_Branding' ) ? KTPWP_Pdf_Branding::export_for_js() : array();
+                        $can_resize     = current_user_can( 'manage_options' );
+                        $ajax_url       = admin_url( 'admin-ajax.php' );
+                        $nonce          = wp_create_nonce( 'ktpwp_ajax_nonce' );
+                        $bulk_resize    = array();
+                        if ( class_exists( 'KTPWP_Pdf_Document_Settings' ) ) {
+                            $bulk_resize = array(
+                                'bulkSealResize' => array(
+                                    'enabled'      => $can_resize,
+                                    'ajaxUrl'      => $ajax_url,
+                                    'nonce'        => $nonce,
+                                    'action'       => 'ktpwp_update_bulk_invoice_seal_size',
+                                    'settingMin'   => KTPWP_Pdf_Document_Settings::SEAL_MAX_SIZE_MIN,
+                                    'settingMax'   => KTPWP_Pdf_Document_Settings::SEAL_MAX_SIZE_MAX,
+                                    'overlayScale' => KTPWP_Pdf_Document_Settings::bulk_issuer_seal_overlay_scale_factor(),
+                                    'overlayMax'   => KTPWP_Pdf_Document_Settings::BULK_ISSUER_SEAL_OVERLAY_MAX,
+                                ),
+                                'bulkLogoResize' => array(
+                                    'enabled'      => $can_resize,
+                                    'ajaxUrl'      => $ajax_url,
+                                    'nonce'        => $nonce,
+                                    'action'       => 'ktpwp_update_bulk_invoice_logo_width',
+                                    'percentMin'   => KTPWP_Pdf_Document_Settings::ISSUER_LOGO_WIDTH_PERCENT_MIN,
+                                    'percentMax'   => KTPWP_Pdf_Document_Settings::ISSUER_LOGO_WIDTH_PERCENT_MAX,
+                                    'minDisplayPx' => KTPWP_Pdf_Document_Settings::LOGO_MAX_WIDTH_MIN,
+                                ),
+                            );
+                        }
+                        return array_merge(
+                            array(
+                                'ajax_url' => $ajax_url,
+                                'nonce'    => $nonce,
+                                'design_settings' => array(
+                                    'odd_row_color' => isset( $design_options['odd_row_color'] ) ? $design_options['odd_row_color'] : '#E7EEFD',
+                                    'even_row_color' => isset( $design_options['even_row_color'] ) ? $design_options['even_row_color'] : '#FFFFFF',
+                                ),
+                            ),
+                            $pdf_export,
+                            $bulk_resize
+                        );
+                    },
+                ),
+            ),
+            'ktp-bulk-invoice-seal-resize' => array(
+                'src'       => 'js/ktp-bulk-invoice-seal-resize.js',
+                'deps'      => array( 'ktp-client-invoice' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-bulk-invoice-seal-resize.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            'ktp-bulk-invoice-logo-resize' => array(
+                'src'       => 'js/ktp-bulk-invoice-logo-resize.js',
+                'deps'      => array( 'ktp-client-invoice' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-bulk-invoice-logo-resize.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            'ktp-bulk-invoice-print' => array(
+                'src'       => 'js/ktp-bulk-invoice-print.js',
+                'deps'      => array( 'ktp-print-iframe', 'ktp-client-invoice' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-bulk-invoice-print.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwpVendor',
+                    'data'   => array(
+                        'html2canvas' => KANTANPRO_PLUGIN_URL . 'js/lib/html2canvas.min.js',
+                        'jspdf'       => KANTANPRO_PLUGIN_URL . 'js/lib/jspdf.umd.min.js',
+                    ),
+                ),
+            ),
+            'ktpwp-service-contract-fields' => array(
+                'src'       => 'js/ktp-service-contract-fields.js',
+                'deps'      => array(),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-service-contract-fields.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwpServiceContractFields',
+                    'data'   => function () {
+                        return array(
+                            'none_value' => class_exists( 'KTPWP_Contract_Billing_Cycle' )
+                                ? KTPWP_Contract_Billing_Cycle::NONE
+                                : 'none',
+                        );
+                    },
+                ),
+            ),
+            'ktp-client-contract' => array(
+                'src'       => 'js/ktp-client-contract.js',
+                'deps'      => array( 'ktp-svg-icons' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-client-contract.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwpClientContract',
+                    'data'   => function () {
+                        $client_id = 0;
+                        if ( KTPWP_Request::has_query( 'data_id' ) ) {
+                            $client_id = absint( KTPWP_Request::query_unslashed( 'data_id' ) );
+                        } elseif ( isset( $_COOKIE['ktpwp_client_id'] ) ) {
+                            $client_id = absint( wp_unslash( $_COOKIE['ktpwp_client_id'] ) );
+                        }
+
+                        return array(
+                            'ajax_url'       => admin_url( 'admin-ajax.php' ),
+                            'nonce'          => wp_create_nonce( 'ktpwp_contract_nonce' ),
+                            'client_id'      => $client_id,
+                            'stripe_enabled' => class_exists( 'KTPWP_Stripe_Billing' ) && KTPWP_Stripe_Billing::is_enabled(),
+                        );
+                    },
+                ),
+            ),
+            'ktp-contract-billing' => array(
+                'src'       => 'js/ktp-contract-billing.js',
+                'deps'      => array(),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-contract-billing.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwpContractBilling',
+                    'data'   => array(
+                        'ajax_url' => admin_url( 'admin-ajax.php' ),
+                        'nonce'    => wp_create_nonce( 'ktpwp_contract_billing_nonce' ),
+                    ),
+                ),
+            ),
+            'ktp-list-print' => array(
+                'src'       => 'js/ktp-list-print.js',
+                'deps'      => array( 'jquery' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-list-print.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            'ktp-tab-list-print' => array(
+                'src'       => 'js/ktp-tab-list-print.js',
+                'deps'      => array( 'jquery' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-tab-list-print.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            'ktp-list-table-mobile' => array(
+                'src'       => 'js/ktp-list-table-mobile.js',
+                'deps'      => array( 'ktp-svg-icons' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-list-table-mobile.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+            ),
+            'ktp-order-delete-confirm' => array(
+                'src'       => 'js/ktp-order-delete-confirm.js',
+                'deps'      => array(),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-order-delete-confirm.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwpOrderDeleteConfirm',
+                    'data'   => array(
+                        'message' => __(
+                            "本当にこの受注書を削除しますか？\n\n請求明細・原価明細・スタッフチャット・添付ファイル・メール送信履歴も削除されます。\nこの操作は元に戻せません。",
+                            'kantanpro'
+                        ),
+                    ),
+                ),
+            ),
+            'ktp-order-contract' => array(
+                'src'       => 'js/ktp-order-contract.js',
+                'deps'      => array( 'ktpwp-number-format' ),
+                'ver'       => KTPWP_PLUGIN_VERSION . '.' . filemtime( KTPWP_PLUGIN_DIR . 'js/ktp-order-contract.js' ),
+                'in_footer' => true,
+                'admin'     => false,
+                'localize'  => array(
+                    'object' => 'ktpwpOrderContract',
+                    'data'   => array(
+                        'ajax_url' => admin_url( 'admin-ajax.php' ),
+                        'nonce'    => wp_create_nonce( 'ktpwp_order_contract_nonce' ),
+                        'icons'    => class_exists( 'KTPWP_SVG_Icons' )
+                            ? array(
+                                'delete' => KTPWP_SVG_Icons::get_icon(
+                                    'delete',
+                                    array(
+                                        'class' => 'ktp-svg-icon',
+                                        'style' => 'font-size:18px;line-height:1;',
+                                    )
+                                ),
+                                'add'    => KTPWP_SVG_Icons::get_icon(
+                                    'add',
+                                    array(
+                                        'class' => 'ktp-svg-icon',
+                                        'style' => 'font-size:18px;line-height:1;',
+                                    )
+                                ),
+                            )
+                            : array(),
+                    ),
+                ),
+            ),
+            // 'ktp-skills-list-effects' => array(
+            // 'src'       => 'js/skills-list-effects.js',
+            // 'deps'      => array( 'jquery' ),
+            // 'ver'       => KTPWP_PLUGIN_VERSION,
+            // 'in_footer' => true,
+            // 'admin'     => false,
+            // ),
+        );
+    }
+
+    /**
+     * フロントエンドアセット読み込み
+     */
+    public function enqueue_frontend_assets() {
+        if ( ! $this->should_enqueue_frontend_assets() ) {
+            return;
+        }
+
+        // 現在のページURLを取得（デバッグログ用）
+        $current_url  = isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
+        $current_page = get_query_var( 'pagename' ) ?: get_query_var( 'page_id' );
+
+        if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+            ktpwp_debug_log( 'KTPWP_Assets: Frontend assets check - URL: ' . $current_url . ', Page: ' . $current_page . ', Should load: true' );
+        }
+
+        $this->enqueue_styles( false );
+        $this->enqueue_scripts( false );
+        $this->localize_frontend_scripts();
+
+        // 税制ポリシーをJSへ注入
+        if ( class_exists( 'KTPWP_Tax_Policy' ) ) {
+            $tax_config = KTPWP_Tax_Policy::get_js_config();
+            wp_add_inline_script( 'ktpwp-js', 'window.ktpwp_tax_policy = ' . wp_json_encode( $tax_config ) . ';', 'before' );
+        }
+
+        if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+            ktpwp_debug_log( 'KTPWP_Assets: Frontend assets enqueued for KantanPro page' );
+        }
+    }
+
+    /**
+     * 管理画面アセット読み込み
+     *
+     * @param string $hook_suffix 現在の管理画面のフック
+     */
+    public function enqueue_admin_assets( $hook_suffix ) {
+        // デバッグ: フック名を出力
+        if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+            ktpwp_debug_log( 'KTPWP_Assets: Admin assets enqueue called for hook: ' . $hook_suffix );
+        }
+
+        $this->enqueue_admin_menu_icons();
+
+        $load_main_admin_assets = $this->is_kantanpro_admin_screen( $hook_suffix );
+
+        // KantanPro 管理画面・Woo 連携画面のみ本体 CSS/JS（他の管理画面での無駄な読み込みを防止）
+        if ( $load_main_admin_assets ) {
+            $this->enqueue_styles( true );
+            $this->enqueue_scripts( true );
+            $this->localize_frontend_scripts(); // 管理画面でもフロントエンド用のAJAX設定を追加
+        }
+
+        // 決済設定ページで寄付通知のCSSを読み込み
+        if ( strpos( $hook_suffix, 'ktp-payment-settings' ) !== false ) {
+            wp_enqueue_style( 
+                'ktpwp-donation-notice-admin', 
+                plugin_dir_url( __DIR__ ) . 'css/ktpwp-donation-notice.css', 
+                array(), 
+                KTPWP_PLUGIN_VERSION 
+            );
+        }
+
+        if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+            ktpwp_debug_log( 'KTPWP_Assets: Admin assets enqueued for hook: ' . $hook_suffix );
+        }
+    }
+
+    /**
+     * KantanPro の管理メニューアイコン用CSSを全管理画面で読み込む。
+     *
+     * 管理メニューはすべての管理画面で表示されるため、設定画面専用CSSに依存させると
+     * 他画面へ移動した際にサブメニューアイコンが消える。
+     */
+    private function enqueue_admin_menu_icons() {
+        // KantanProEX 設定サブメニューは「文字のみ」表示に統一するため、
+        // 管理メニュー専用アイコンCSSは読み込まない。
+        return;
+    }
+
+    /**
+     * CSS読み込み
+     *
+     * @param bool $is_admin 管理画面かどうか
+     */
+    private function enqueue_styles( $is_admin = false ) {
+        foreach ( $this->styles as $handle => $style ) {
+            if ( $style['admin'] === $is_admin || ! $style['admin'] ) {
+                $src = $this->get_asset_url( $style['src'] );
+                
+                // Material Symbolsの場合は重複読み込みを防ぐ
+                if ( $handle === 'material-symbols-outlined' ) {
+                    // 既にプリロードされている場合はスキップ
+                    if ( isset( $style['preload'] ) && $style['preload'] ) {
+                        continue;
+                    }
+                }
+                
+                // バージョン管理（CSSファイル更新時のブラウザキャッシュ対策として
+                // プラグインバージョンにファイル更新時刻を付加する）
+                $version = isset( $style['ver'] ) ? $style['ver'] : KTPWP_PLUGIN_VERSION;
+                if ( ! empty( $style['src'] ) ) {
+                    $file_path = plugin_dir_path( dirname( __FILE__ ) ) . ltrim( $style['src'], '/' );
+                    if ( file_exists( $file_path ) ) {
+                        $version .= '.' . filemtime( $file_path );
+                    }
+                }
+                
+                wp_enqueue_style( $handle, $src, $style['deps'], $version, $style['media'] );
+            }
+        }
+    }
+
+    /**
+     * JavaScript読み込み
+     *
+     * @param bool $is_admin 管理画面かどうか
+     */
+    private function enqueue_scripts( $is_admin = false ) {
+        wp_enqueue_script( 'jquery' );
+
+        // 現在のタブ名を取得（フロントエンドのみ）
+        // サービス／協力会社／顧客タブでは受注書関連の重いJSを読み込まない
+        // （メモ欄クリック時のフリーズ・ページ読み込み遅延の主原因対策）
+        $current_tab_name = '';
+        if ( ! $is_admin ) {
+            $current_tab_name = ktpwp_resolve_tab_name( '' );
+        }
+
+        $non_order_tabs = array( 'service', 'supplier', 'client', 'list' );
+        $should_skip_order_scripts = ( ! $is_admin && in_array( $current_tab_name, $non_order_tabs, true ) );
+
+        // 受注書まわりでしか使わないタブでは jQuery UI Sortable を読み込まない
+        if ( $is_admin || ! $should_skip_order_scripts ) {
+            wp_enqueue_script( 'jquery-ui-sortable' );
+        }
+
+        // 受注書専用スクリプト（サービス／協力会社／顧客タブでは不要）
+        $order_only_scripts = array(
+            'ktp-invoice-items',
+            'ktp-cost-items',
+            'ktp-service-selector',
+            'ktp-supplier-selector',
+            'ktp-purchase-order-email',
+            'ktp-calculation-monitor',
+            'ktpwp-delivery-dates',
+            'ktp-order-preview',
+            'ktp-order-inline-projectname',
+            'ktp-order-delete-confirm',
+            'ktp-order-contract',
+            'ktp-email-popup',
+        );
+
+        // マスタ一覧タブ（顧客・サービス等）のリスト印刷
+        $tab_list_print_tabs         = array( 'client', 'service', 'supplier' );
+        $tab_list_print_only_scripts = array( 'ktp-tab-list-print' );
+        $master_detail_tabs          = array( 'client', 'service', 'supplier' );
+        $master_detail_only_scripts  = array( 'ktp-list-table-mobile' );
+
+        // 顧客タブ専用（顧客以外のタブでは不要な MutationObserver を避ける）
+        $client_only_scripts = array( 'ktp-client-delete-popup', 'ktp-client-invoice', 'ktp-bulk-invoice-seal-resize', 'ktp-bulk-invoice-logo-resize', 'ktp-bulk-invoice-print', 'ktp-client-contract' );
+
+        // 仕事リストタブ専用
+        $list_only_scripts = array( 'ktp-contract-billing', 'ktp-list-print' );
+
+        // 宛名印刷（顧客・協力会社タブ）
+        $atena_print_tabs         = array( 'client', 'supplier' );
+        $atena_print_only_scripts = array( 'ktp-atena-print', 'ktp-atena-label-buttons' );
+
+        foreach ( $this->scripts as $handle => $script ) {
+            if ( $script['admin'] === $is_admin || ! $script['admin'] ) {
+                // 権限チェック
+                if ( isset( $script['capability'] ) && ! current_user_can( $script['capability'] ) ) {
+                    continue;
+                }
+
+                // 受注書以外のタブでは受注書関連JSをスキップ
+                if ( $should_skip_order_scripts && in_array( $handle, $order_only_scripts, true ) ) {
+                    continue;
+                }
+                // 顧客タブ以外では顧客専用JSをスキップ
+                if ( ! $is_admin && $current_tab_name !== '' && $current_tab_name !== 'client'
+                    && in_array( $handle, $client_only_scripts, true ) ) {
+                    continue;
+                }
+                // リスト印刷JSは対象マスタタブのみ
+                if ( ! $is_admin && $current_tab_name !== ''
+                    && ! in_array( $current_tab_name, $tab_list_print_tabs, true )
+                    && in_array( $handle, $tab_list_print_only_scripts, true ) ) {
+                    continue;
+                }
+                if ( ! $is_admin && $current_tab_name !== ''
+                    && ! in_array( $current_tab_name, $master_detail_tabs, true )
+                    && in_array( $handle, $master_detail_only_scripts, true ) ) {
+                    continue;
+                }
+                // 仕事リスト以外では定期請求JSをスキップ
+                if ( ! $is_admin && $current_tab_name !== '' && $current_tab_name !== 'list'
+                    && in_array( $handle, $list_only_scripts, true ) ) {
+                    continue;
+                }
+                // 宛名印刷は顧客・協力会社タブのみ
+                if ( ! $is_admin && $current_tab_name !== ''
+                    && ! in_array( $current_tab_name, $atena_print_tabs, true )
+                    && in_array( $handle, $atena_print_only_scripts, true ) ) {
+                    continue;
+                }
+
+                $src = $this->get_asset_url( $script['src'] );
+                wp_enqueue_script( $handle, $src, $script['deps'], $script['ver'], $script['in_footer'] );
+
+                // Localizeスクリプト
+                if ( isset( $script['localize'] ) ) {
+                    $this->localize_script( $handle, $script['localize'] );
+                }
+
+                // 管理画面でktp-jsスクリプトが読み込まれた場合、スタッフチャット用AJAX設定を追加
+                if ( $is_admin && $handle === 'ktpwp-js' ) {
+                    $ajax_data = $this->get_unified_ajax_config();
+
+                    wp_add_inline_script( 'ktpwp-js', 'window.ktpwp_ajax = ' . wp_json_encode( $ajax_data ) . ';', 'after' );
+                    wp_add_inline_script( 'ktpwp-js', 'window.ktpwp_ajax_object = ' . wp_json_encode( $ajax_data ) . ';', 'after' );
+                    wp_add_inline_script( 'ktpwp-js', 'window.ajaxurl = ' . wp_json_encode( $ajax_data['ajax_url'] ) . ';', 'after' );
+
+
+                    if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+                        ktpwp_debug_log( 'KTPWP Assets: Admin AJAX config added for ktp-js with unified nonce: ' . wp_json_encode( $ajax_data ) );
+                    }
+                }
+
+
+            }
+        }
+    }
+
+    /**
+     * フロントエンド用JavaScript設定
+     */
+    private function localize_frontend_scripts() {
+        // デバッグログ
+        if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+            ktpwp_debug_log( 'KTPWP Assets: localize_frontend_scripts called' );
+        }
+
+        // 統一されたAJAX設定を使用
+        $ajax_data = $this->get_unified_ajax_config();
+
+        if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+            ktpwp_debug_log( 'KTPWP Assets: AJAX data prepared with unified nonce: ' . wp_json_encode( $ajax_data ) );
+        }
+
+        wp_add_inline_script( 'ktpwp-js', 'var ktpwp_ajax_object = ' . wp_json_encode( $ajax_data ) . ';' );
+        wp_add_inline_script( 'ktpwp-js', 'var ktpwp_ajax = ' . wp_json_encode( $ajax_data ) . ';' );
+        wp_add_inline_script( 'ktpwp-js', 'var ajaxurl = ' . wp_json_encode( $ajax_data['ajax_url'] ) . ';' );
+
+        // 翻訳ラベル
+        wp_add_inline_script( 'ktpwp-js', 'var ktpwpCostShowLabel = ' . wp_json_encode( esc_html__( '表示', 'kantanpro' ) ) . ';' );
+        wp_add_inline_script( 'ktpwp-js', 'var ktpwpCostHideLabel = ' . wp_json_encode( esc_html__( '非表示', 'kantanpro' ) ) . ';' );
+        wp_add_inline_script( 'ktpwp-js', 'var ktpwpStaffChatShowLabel = ' . wp_json_encode( esc_html__( '表示', 'kantanpro' ) ) . ';' );
+        wp_add_inline_script( 'ktpwp-js', 'var ktpwpStaffChatHideLabel = ' . wp_json_encode( esc_html__( '非表示', 'kantanpro' ) ) . ';' );
+
+        // デバッグ情報
+
+
+        if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+            ktpwp_debug_log( 'KTPWP Assets: Inline scripts added with unified nonce' );
+        }
+    }
+
+    /**
+     * スクリプトローカライズ
+     *
+     * @param string $handle スクリプトハンドル
+     * @param array  $localize_data ローカライズデータ
+     */
+    private function localize_script( $handle, $localize_data ) {
+        // スクリプトが登録されているかチェック
+        if ( ! wp_script_is( $handle, 'registered' ) ) {
+            if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+                ktpwp_debug_log( "KTPWP: Script handle '{$handle}' is not registered for localization." );
+            }
+            return;
+        }
+
+        // ローカライズデータが配列でない場合は処理しない
+        if ( ! is_array( $localize_data ) ) {
+            if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+                ktpwp_debug_log( "KTPWP: Localize data for '{$handle}' must be an array." );
+            }
+            return;
+        }
+
+        // 複数のローカライズデータかどうかチェック（数値キーの配列で、最初の要素がobject/dataを持つ場合）
+        if ( isset( $localize_data[0] ) && is_array( $localize_data[0] ) && isset( $localize_data[0]['object'] ) ) {
+            // 複数のローカライズデータ
+            foreach ( $localize_data as $data ) {
+                if ( isset( $data['object'] ) && isset( $data['data'] ) ) {
+                    // データが配列でない場合は配列に変換
+                    $localize_array = is_array( $data['data'] ) ? $data['data'] : array( 'value' => $data['data'] );
+                    wp_localize_script( $handle, $data['object'], $localize_array );
+                }
+            }
+        } elseif ( isset( $localize_data['object'] ) && isset( $localize_data['data'] ) ) {
+            // 単一のローカライズデータ
+            // データが関数の場合は実行して配列を取得
+            $data = $localize_data['data'];
+            if ( is_callable( $data ) ) {
+                $data = call_user_func( $data );
+            }
+
+            // データが配列でない場合は配列に変換
+            $localize_array = is_array( $data ) ? $data : array( 'value' => $data );
+            wp_localize_script( $handle, $localize_data['object'], $localize_array );
+        } elseif ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+                ktpwp_debug_log( "KTPWP: Invalid localize data format for '{$handle}'. Expected 'object' and 'data' keys." );
+        }
+    }
+
+    /**
+     * アセットURLの取得
+     *
+     * @param string $path ファイルパス
+     * @return string
+     */
+    private function get_asset_url( $path ) {
+        if ( strpos( $path, 'http' ) === 0 ) {
+            // 外部URL
+            return $path;
+        }
+        return KANTANPRO_PLUGIN_URL . $path;
+    }
+
+    /**
+     * デバッグモードの取得
+     *
+     * @return bool
+     */
+    private function get_debug_mode() {
+        return ( defined( 'WP_DEBUG' ) && WP_DEBUG ) || ( defined( 'SCRIPT_DEBUG' ) && SCRIPT_DEBUG );
+    }
+
+    /**
+     * プリロードリンクの追加
+     */
+    public function add_preload_links() {
+        // アイコンは同梱の SVG を使用するため、外部フォント CDN へのプリロードは行わない。
+    }
+
+    /**
+     * アセットを動的に追加
+     *
+     * @param string $handle ハンドル名
+     * @param array  $asset アセット設定
+     * @param string $type 'style' または 'script'
+     */
+    public function add_asset( $handle, $asset, $type = 'script' ) {
+        if ( $type === 'style' ) {
+            $this->styles[ $handle ] = $asset;
+        } else {
+            $this->scripts[ $handle ] = $asset;
+        }
+    }
+
+    /**
+     * アセットを削除
+     *
+     * @param string $handle ハンドル名
+     * @param string $type 'style' または 'script'
+     */
+    public function remove_asset( $handle, $type = 'script' ) {
+        if ( $type === 'style' ) {
+            unset( $this->styles[ $handle ] );
+        } else {
+            unset( $this->scripts[ $handle ] );
+        }
+    }
+
+    /**
+     * ナンス値を統一して取得
+     *
+     * @return string 統一されたstaff_chatナンス値
+     */
+    private function get_unified_staff_chat_nonce() {
+        return KTPWP_Nonce_Manager::get_instance()->get_staff_chat_nonce();
+    }
+
+    /**
+     * 統一されたAJAX設定を取得
+     *
+     * @return array 統一されたAJAX設定配列
+     */
+    private function get_unified_ajax_config() {
+        return KTPWP_Nonce_Manager::get_instance()->get_unified_ajax_config();
+    }
+
+    /**
+     * wp_headでAJAX設定を出力
+     */
+    public function output_ajax_config() {
+        if ( ! $this->should_enqueue_frontend_assets() ) {
+            return;
+        }
+        if ( ! wp_script_is( 'ktpwp-js', 'enqueued' ) && ! wp_script_is( 'ktpwp-js', 'done' ) ) {
+            return;
+        }
+
+        $ajax_data = $this->get_unified_ajax_config();
+
+        // 生の <script> を出さず WordPress のスクリプトキューに載せる
+        ktpwp_add_inline_script(
+            'window.ktpwp_ajax = ' . wp_json_encode( $ajax_data ) . ';'
+            . 'window.ktpwp_ajax_object = ' . wp_json_encode( $ajax_data ) . ';'
+            . 'window.ktpwp_autosave_nonce = ' . wp_json_encode( $ajax_data['nonce'] ) . ';'
+            . 'window.ajaxurl = ' . wp_json_encode( $ajax_data['ajax_url'] ) . ';'
+            . ( ( defined( 'KANTANPRO_VERBOSE_CONSOLE' ) && KANTANPRO_VERBOSE_CONSOLE )
+                ? 'console.log("Head: AJAX設定を出力", window.ktpwp_ajax);' : '' )
+        );
+
+        if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+            ktpwp_debug_log( 'KTPWP Assets: AJAX config output in head (debug mode): ' . wp_json_encode( $ajax_data ) );
+        }
+    }
+
+    /**
+     * wp_footerでAJAX設定のフォールバック出力
+     */
+    public function output_ajax_config_fallback() {
+        if ( ! $this->should_enqueue_frontend_assets() ) {
+            return;
+        }
+        $ajax_data = $this->get_unified_ajax_config();
+
+        // 生の <script> を出さず WordPress のスクリプトキューに載せる
+        ktpwp_add_inline_script(
+            'if (typeof window.ktpwp_ajax === "undefined") {'
+            . 'window.ktpwp_ajax = ' . wp_json_encode( $ajax_data ) . ';'
+            . 'window.ktpwp_ajax_object = ' . wp_json_encode( $ajax_data ) . ';'
+            . 'window.ktpwp_autosave_nonce = ' . wp_json_encode( $ajax_data['nonce'] ) . ';'
+            . 'window.ajaxurl = ' . wp_json_encode( $ajax_data['ajax_url'] ) . ';'
+            . ( ( defined( 'KANTANPRO_VERBOSE_CONSOLE' ) && KANTANPRO_VERBOSE_CONSOLE )
+                ? 'console.log("Footer fallback: AJAX設定を出力", window.ktpwp_ajax);' : '' )
+            . '}'
+        );
+
+        if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+            ktpwp_debug_log( 'KTPWP Assets: Fallback AJAX config output in footer (debug mode)' );
+        }
+    }
+
+    /**
+     * 適切なタイミングで翻訳ドメインをロード
+     */
+    public function load_textdomain_late() {
+        // wp.org 版では不要（WordPress が翻訳を自動読み込みする）
+    }
+
+    /**
+     * SVGアイコンのスタイルを出力
+     */
+    public function enqueue_svg_icon_styles() {
+        if ( ! $this->should_enqueue_frontend_assets() ) {
+            return;
+        }
+        if ( ! class_exists( 'KTPWP_SVG_Icons' ) ) {
+            return;
+        }
+        if ( ! wp_style_is( 'ktpwp-css', 'registered' ) && ! wp_style_is( 'ktpwp-css', 'enqueued' ) ) {
+            return;
+        }
+        wp_enqueue_style( 'ktpwp-svg-icons', KANTANPRO_PLUGIN_URL . 'css/ktp-svg-icons.css', array( 'ktpwp-css' ), KANTANPRO_PLUGIN_VERSION );
+
+        // サービスタブの契約フィールド用 CSS（静的）。
+        // 以前はショートコード出力の本文に生の <style> を混ぜていた。
+        if ( class_exists( 'KTPWP_Service_Class' ) && method_exists( 'KTPWP_Service_Class', 'get_contract_fields_css' ) ) {
+            wp_add_inline_style( 'ktpwp-css', wp_strip_all_tags( KTPWP_Service_Class::get_contract_fields_css() ) );
+        }
+    }
+}

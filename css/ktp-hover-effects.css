@@ -1,0 +1,34 @@
+/*
+ * ホバー表現
+ * 以前は HTML のインライン onmouseover / onmouseout で付けていたもの。
+ * 元の色などはインライン style に書かれているので、変わるプロパティだけ !important で上書きする。
+ */
+
+/* ページネーションの丸ボタン */
+[data-ktp-hover="lift"]:hover {
+	background-color: #f5f5f5 !important;
+	transform: translateY(-1px) !important;
+	box-shadow: 0 2px 5px rgba(0, 0, 0, 0.15) !important;
+}
+
+/* 協力会社スキル：追加ボタン */
+[data-ktp-hover="skill-add"]:hover {
+	background-color: #218838 !important;
+}
+
+/* 協力会社スキル：削除ボタン */
+[data-ktp-hover="skill-delete"]:hover {
+	background-color: #c82333 !important;
+}
+
+/* 検索結果の閉じるリンク */
+[data-ktp-hover="search-close"]:hover {
+	color: #333 !important;
+	background: #eee !important;
+}
+
+/* レポートタブの切り替えボタン */
+[data-ktp-hover="report-btn"]:hover {
+	transform: translateY(-1px) !important;
+	box-shadow: 0 2px 5px rgba(0, 0, 0, 0.15) !important;
+}
